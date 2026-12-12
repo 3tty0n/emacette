@@ -15,7 +15,8 @@ Part of the [emacette user guide](README.md).
 - `C-x C-s` — save the buffer.
 - `C-x C-c` — quit; prompt only when the buffer differs from the last loaded or saved text.
 - `C-x C-w` — write the buffer to a file (save as).
-- `C-x C-f` — find and show a file in the current window (no new tab).
+- `C-x C-f` — find and show a file in the current window (no new tab). `RET`
+  on a directory opens a [dired](dired.md) listing.
 - `C-x t n` / `C-x t p` — next / previous tab.
 - `C-x t 2` — new tab with an empty buffer.
 - `C-x t 0` — close the current tab; `C-x t k` is an alias.

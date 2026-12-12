@@ -23,6 +23,7 @@ use crate::window::{SplitDir, WindowSet, MAX_WINDOWS};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
     FindFile,
+    Dired,
     Save,
     WriteFile,
     Quit,
@@ -70,6 +71,7 @@ pub enum Cmd {
 
 pub const COMMANDS: &[(&str, Cmd)] = &[
     ("find-file", Cmd::FindFile),
+    ("dired", Cmd::Dired),
     ("save-buffer", Cmd::Save),
     ("write-file", Cmd::WriteFile),
     ("kill-emacs", Cmd::Quit),
@@ -227,10 +229,8 @@ impl Editor {
         match path {
             Some(path) => {
                 if path.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{} is a directory", path.display()),
-                    ));
+                    let buffer = Buffer::dired(&path)?;
+                    return Ok(Self::from_buffer(buffer, config));
                 }
                 if path.exists() {
                     let buffer = Buffer::open(&path)?;
@@ -251,12 +251,7 @@ impl Editor {
     }
 
     pub fn from_buffer(buffer: Buffer, config: Config) -> Self {
-        let first_line: String = buffer
-            .lines
-            .first()
-            .map(|l| l.iter().copied().collect())
-            .unwrap_or_default();
-        let mode = Lang::detect(buffer.path.as_deref(), Some(&first_line));
+        let mode = buffer_mode(&buffer);
         let theme = Theme::by_name(config.theme);
         let settings = config.settings_for(mode);
         let version = buffer.version;
@@ -507,12 +502,8 @@ impl Editor {
     }
 
     fn set_buffer(&mut self, buffer: Buffer) {
-        let first_line: String = buffer
-            .lines
-            .first()
-            .map(|l| l.iter().copied().collect())
-            .unwrap_or_default();
-        self.mode = Lang::detect(buffer.path.as_deref(), Some(&first_line));
+        let mode = buffer_mode(&buffer);
+        self.mode = mode;
         self.settings = self.config.settings_for(self.mode);
         self.highlighter = Highlighter::new(self.mode, buffer.version);
         self.buffer = buffer;
@@ -803,12 +794,7 @@ impl Editor {
         }
 
         let version = buffer.version;
-        let first_line: String = buffer
-            .lines
-            .first()
-            .map(|line| line.iter().copied().collect())
-            .unwrap_or_default();
-        let mode = Lang::detect(buffer.path.as_deref(), Some(&first_line));
+        let mode = buffer_mode(&buffer);
         let settings = self.config.settings_for(mode);
 
         self.buffer.point = self.view.point;
@@ -895,6 +881,10 @@ impl Editor {
 
     pub fn handle_paste(&mut self, text: &str) {
         if self.overlay.is_some() || self.confirm.is_some() {
+            return;
+        }
+        if self.buffer.dired_dir.is_some() {
+            self.message = "Text is read-only".into();
             return;
         }
         if let Some(mb) = self.minibuffer.as_mut() {
@@ -1527,6 +1517,16 @@ impl Editor {
             return;
         }
 
+        if self.buffer.dired_dir.is_some() {
+            if self.handle_dired_key(&key) {
+                return;
+            }
+            if self.dired_edit_key(&key) {
+                self.message = "Text is read-only".into();
+                return;
+            }
+        }
+
         match key.code {
             KeyCode::Char(c) if key.ctrl => self.handle_ctrl(c),
             KeyCode::Char(c) if key.alt => self.handle_alt(c),
@@ -1965,7 +1965,76 @@ impl Editor {
         }
     }
 
+    // --------------------------------------------------------------- dired
+
+    /// Dired-specific keys. Returns true when the key was consumed.
+    fn handle_dired_key(&mut self, key: &Key) -> bool {
+        match key.code {
+            KeyCode::Enter if !key.ctrl && !key.alt => {
+                self.dired_open();
+                true
+            }
+            KeyCode::Char('g') if !key.ctrl && !key.alt => {
+                self.dired_refresh();
+                true
+            }
+            KeyCode::Char('q') if !key.ctrl && !key.alt => {
+                self.close_tab();
+                true
+            }
+            KeyCode::Char('^') if !key.ctrl && !key.alt => {
+                self.dired_parent();
+                true
+            }
+            KeyCode::Char('m') if !key.ctrl && !key.alt => {
+                self.dired_mark('*', "Marked");
+                true
+            }
+            KeyCode::Char('u') if !key.ctrl && !key.alt => {
+                self.dired_mark(' ', "Unmarked");
+                true
+            }
+            KeyCode::Char('U') if !key.ctrl && !key.alt => {
+                self.dired_unmark_all();
+                true
+            }
+            KeyCode::Char('d') if !key.ctrl && !key.alt => {
+                self.dired_mark('D', "Flagged for deletion");
+                true
+            }
+            KeyCode::Char('x') if !key.ctrl && !key.alt => {
+                self.dired_execute();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keys that would edit the buffer; dired listings reject them.
+    fn dired_edit_key(&self, key: &Key) -> bool {
+        match key.code {
+            KeyCode::Char(_) if !key.ctrl && !key.alt => true,
+            KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab if !key.ctrl && !key.alt => true,
+            KeyCode::Backspace | KeyCode::Delete => true,
+            KeyCode::Char(c) if key.ctrl => {
+                matches!(
+                    c.to_ascii_lowercase(),
+                    'd' | 'h' | 'k' | 'y' | 'w' | 't' | 'o' | 'j' | '/' | '_' | '7'
+                )
+            }
+            KeyCode::Char(c) if key.alt => !matches!(
+                c,
+                'f' | 'b' | 'a' | 'e' | '<' | '>' | 'v' | 'w' | 'g' | 'x' | 'm'
+            ),
+            _ => false,
+        }
+    }
+
     fn save_buffer(&mut self) {
+        if self.buffer.dired_dir.is_some() {
+            self.message = "Dired buffer is read-only".into();
+            return;
+        }
         if self.buffer.path.is_none() {
             self.prompt_write_file(false);
             return;
@@ -1986,6 +2055,10 @@ impl Editor {
     }
 
     fn save_and_quit(&mut self) {
+        if self.buffer.dired_dir.is_some() {
+            self.finish_quit(0);
+            return;
+        }
         if self.buffer.path.is_none() {
             self.prompt_write_file(true);
             return;
@@ -2496,8 +2569,9 @@ impl Editor {
         };
         let text = mb.text();
         let trimmed = text.trim().to_string();
-        // In file prompts, RET on an existing directory moves into it instead
-        // of trying to open it as a file.
+        // In file prompts, RET on an existing directory: find-file opens a
+        // dired listing (like Emacs); write-file stays in the prompt so the
+        // file name can be completed inside that directory.
         if matches!(
             &mb.kind,
             PromptKind::FindFile | PromptKind::WriteFile { .. }
@@ -2505,6 +2579,10 @@ impl Editor {
         {
             let path = self.resolve_path(&trimmed);
             if path.is_dir() {
+                if matches!(&mb.kind, PromptKind::FindFile) {
+                    self.open_dired(path);
+                    return;
+                }
                 let input = if trimmed.ends_with('/') {
                     trimmed
                 } else {
@@ -2785,7 +2863,15 @@ impl Editor {
             }
             entries.push((name, entry.path().is_dir()));
         }
-        if name_part.starts_with('.') {
+        entries.sort();
+        // `./` and `../` are offered when browsing a directory (an empty name
+        // part) or when the input starts with a dot.  They are appended after
+        // the real matches so cycling reaches the directory's own entries
+        // first.
+        if name_part.is_empty() {
+            entries.push((".".to_string(), true));
+            entries.push(("..".to_string(), true));
+        } else if name_part.starts_with('.') {
             if ".".starts_with(name_part) {
                 entries.push((".".to_string(), true));
             }
@@ -2793,7 +2879,6 @@ impl Editor {
                 entries.push(("..".to_string(), true));
             }
         }
-        entries.sort();
         let candidates: Vec<String> = entries
             .into_iter()
             .map(|(name, is_dir)| format!("{dir_part}{name}{}", if is_dir { "/" } else { "" }))
@@ -2812,7 +2897,7 @@ impl Editor {
 
     fn open_file(&mut self, path: PathBuf) {
         if path.is_dir() {
-            self.message = format!("{} is a directory", path.display());
+            self.open_dired(path);
             return;
         }
         match Buffer::open(&path) {
@@ -2823,6 +2908,150 @@ impl Editor {
             }
             Err(e) => self.message = format!("Cannot open {}: {e}", path.display()),
         }
+    }
+
+    fn open_dired(&mut self, dir: PathBuf) {
+        let dir = fs::canonicalize(&dir).unwrap_or(dir);
+        match Buffer::dired(&dir) {
+            Ok(buffer) => self.open_in_tab(buffer, false),
+            Err(e) => self.message = format!("Cannot read {}: {e}", dir.display()),
+        }
+    }
+
+    /// Open the entry at point: directories become dired listings, files
+    /// become ordinary buffers.  `.` re-reads the listing, `..` moves up.
+    fn dired_open(&mut self) {
+        let row = self.buffer.point.row;
+        let Some(entry) = self.buffer.dired_row(row).cloned() else {
+            self.message = "No file on this line".into();
+            return;
+        };
+        match entry.name.as_str() {
+            "." => self.dired_refresh(),
+            ".." => self.dired_parent(),
+            _ => {
+                let path = self.buffer.dired_dir.as_ref().unwrap().join(&entry.name);
+                self.open_file(path);
+            }
+        }
+    }
+
+    /// Re-read the directory listing.
+    fn dired_refresh(&mut self) {
+        let Some(dir) = self.buffer.dired_dir.clone() else {
+            return;
+        };
+        match Buffer::dired(&dir) {
+            Ok(buffer) => {
+                self.set_buffer(buffer);
+                if !self.buffer.dired_entries.is_empty() {
+                    self.buffer.point = Point::new(1, 0);
+                    self.view.point = self.buffer.point;
+                }
+                self.message = format!("Refreshed {}", dir.display());
+            }
+            Err(e) => self.message = format!("Cannot read {}: {e}", dir.display()),
+        }
+    }
+
+    /// Move to the parent directory (`^` in dired).
+    fn dired_parent(&mut self) {
+        let Some(dir) = self.buffer.dired_dir.clone() else {
+            return;
+        };
+        let Some(parent) = dir.parent() else {
+            self.message = "No parent directory".into();
+            return;
+        };
+        if parent == dir {
+            self.dired_refresh();
+        } else {
+            self.open_file(parent.to_path_buf());
+        }
+    }
+
+    /// Mark, unmark, or flag the entry at point (`m`, `u`, `d` in dired).
+    fn dired_mark(&mut self, mark: char, message: &str) {
+        let row = self.buffer.point.row;
+        let dot_entry = self
+            .buffer
+            .dired_row(row)
+            .map(|entry| matches!(entry.name.as_str(), "." | ".."))
+            .unwrap_or(false);
+        if mark == 'D' && dot_entry {
+            self.message = "(Nothing to flag on . or ..)".into();
+            return;
+        }
+        if self.buffer.dired_set_mark(row, mark) {
+            self.needs_redraw = true;
+        }
+        self.message = message.into();
+    }
+
+    /// Clear every mark and deletion flag (`U` in dired).
+    fn dired_unmark_all(&mut self) {
+        let mut changed = false;
+        for row in 1..self.buffer.dired_entries.len() + 1 {
+            let flagged = self
+                .buffer
+                .lines
+                .get(row)
+                .and_then(|line| line.first().copied())
+                .is_some_and(|c| c == '*' || c == 'D');
+            if flagged && self.buffer.dired_set_mark(row, ' ') {
+                changed = true;
+            }
+        }
+        if changed {
+            self.needs_redraw = true;
+        }
+        self.message = "Unmarked all".into();
+    }
+
+    /// Delete the entries flagged with `d` (`x` in dired).  Directories are
+    /// removed only when empty.
+    fn dired_execute(&mut self) {
+        let Some(dir) = self.buffer.dired_dir.clone() else {
+            return;
+        };
+        let flagged: Vec<(String, bool)> = self
+            .buffer
+            .lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(row, line)| {
+                line.first() == Some(&'D') && row - 1 < self.buffer.dired_entries.len()
+            })
+            .map(|(row, _)| {
+                let entry = &self.buffer.dired_entries[row - 1];
+                (entry.name.clone(), entry.is_dir)
+            })
+            .collect();
+        if flagged.is_empty() {
+            self.message = "(No deletions requested)".into();
+            return;
+        }
+        let mut deleted = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for (name, is_dir) in flagged {
+            let path = dir.join(&name);
+            let result = if is_dir {
+                fs::remove_dir(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            match result {
+                Ok(()) => deleted += 1,
+                Err(e) => failed.push(format!("{name}: {e}")),
+            }
+        }
+        self.dired_refresh();
+        self.message = if failed.is_empty() {
+            format!("Deleted {deleted} item(s)")
+        } else {
+            format!("Deleted {deleted} item(s); {}", failed.join("; "))
+        };
     }
 
     fn run_mx(&mut self, name: &str) {
@@ -2851,6 +3080,16 @@ impl Editor {
     fn run_command(&mut self, command: Cmd) {
         match command {
             Cmd::FindFile => self.prompt_find_file(),
+            Cmd::Dired => {
+                // List the current buffer's directory right away; inside a
+                // listing, re-list the directory itself.
+                let dir = self
+                    .buffer
+                    .dired_dir
+                    .clone()
+                    .unwrap_or_else(|| self.buffer.dir());
+                self.open_dired(dir);
+            }
             Cmd::Save => self.save_buffer(),
             Cmd::WriteFile => self.prompt_write_file(false),
             Cmd::Quit => self.quit_request(),
@@ -2994,13 +3233,7 @@ impl Editor {
     }
 
     fn refresh_mode(&mut self) {
-        let first_line: String = self
-            .buffer
-            .lines
-            .first()
-            .map(|l| l.iter().copied().collect())
-            .unwrap_or_default();
-        let mode = Lang::detect(self.buffer.path.as_deref(), Some(&first_line));
+        let mode = buffer_mode(&self.buffer);
         if mode != self.mode {
             self.mode = mode;
             self.settings = self.config.settings_for(mode);
@@ -3099,6 +3332,20 @@ fn matching_pair(open: char, close: char) -> bool {
         (open, close),
         ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
     )
+}
+
+/// Mode for a buffer. Dired listings always stay in plain-text mode
+/// regardless of the directory name.
+fn buffer_mode(buffer: &Buffer) -> Lang {
+    if buffer.dired_dir.is_some() {
+        return Lang::Plain;
+    }
+    let first_line: String = buffer
+        .lines
+        .first()
+        .map(|l| l.iter().copied().collect())
+        .unwrap_or_default();
+    Lang::detect(buffer.path.as_deref(), Some(&first_line))
 }
 
 fn expand_tilde(input: &str) -> PathBuf {
@@ -3252,7 +3499,7 @@ mod tests {
     }
 
     #[test]
-    fn find_file_does_not_insert_a_unique_candidate_immediately() {
+    fn find_file_lists_dot_entries_when_browsing_a_directory() {
         let dir = temp_dir();
         fs::write(dir.join("only.txt"), "a").unwrap();
         let mut ed = editor_in(&dir, "");
@@ -3266,17 +3513,33 @@ mod tests {
             ed.minibuffer_text().as_deref(),
             Some(format!("{}/", dir.display()).as_str())
         );
-        assert_eq!(
-            ed.minibuffer
-                .as_ref()
-                .unwrap()
-                .completion
-                .as_ref()
-                .unwrap()
-                .candidates
-                .len(),
-            1
-        );
+        let candidates = &ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates;
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates.iter().any(|name| name.ends_with("only.txt")));
+        assert!(candidates.iter().any(|name| name.ends_with("./")));
+        assert!(candidates.iter().any(|name| name.ends_with("../")));
+        // With a name prefix the dot entries are filtered away.
+        ed.minibuffer
+            .as_mut()
+            .unwrap()
+            .set_text(&format!("{}/on", dir.display()));
+        ed.prime_completion();
+        let candidates = &ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates;
+        assert_eq!(candidates, &vec![format!("{}/only.txt", dir.display())]);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -3330,6 +3593,11 @@ mod tests {
         ed.complete(true);
         assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
 
+        // The second Tab lists sub/'s contents (with ./ and ../); the third
+        // Tab selects the first entry.
+        ed.complete(true);
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
+        assert!(ed.minibuffer.as_ref().unwrap().completion.is_some());
         ed.complete(true);
         assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/inside.txt"));
         fs::remove_dir_all(&dir).ok();
@@ -3361,7 +3629,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_moves_into_a_directory_in_find_file() {
+    fn enter_opens_a_dired_listing_in_find_file() {
         let dir = temp_dir();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
@@ -3375,19 +3643,278 @@ mod tests {
         assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
 
         ed.handle_key(Key::code(KeyCode::Enter));
-        assert_eq!(
-            ed.minibuffer_text().as_deref(),
-            Some("sub/"),
-            "RET on a directory keeps the prompt open at that directory"
+        assert!(
+            ed.minibuffer.is_none(),
+            "RET on a directory closes the prompt"
         );
-        let mb = ed.minibuffer.as_ref().unwrap();
-        assert!(mb
-            .completion
-            .as_ref()
-            .unwrap()
-            .candidates
+        let expected = dir.join("sub");
+        assert_eq!(
+            ed.buffer.dired_dir.as_deref(),
+            Some(expected.canonicalize().unwrap().as_path()),
+            "RET on a directory opens a dired listing"
+        );
+        assert!(ed
+            .buffer
+            .lines
             .iter()
-            .any(|name| name.ends_with("inside.txt")));
+            .any(|line| line.iter().collect::<String>().contains("inside.txt")));
+        assert!(!ed.buffer.modified);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_ret_opens_files_and_directories() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        fs::write(dir.join("nested/deep.txt"), "deep").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+
+        // Move to note.txt and open it.
+        let note_row = ed
+            .buffer
+            .lines
+            .iter()
+            .position(|line| line.iter().collect::<String>().contains("note.txt"))
+            .unwrap();
+        while ed.buffer.point.row < note_row {
+            ed.buffer.move_vertical(1);
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert!(ed.buffer.dired_dir.is_none());
+        assert_eq!(ed.buffer.display_name(), "note.txt");
+
+        // Back to the listing, then open the nested directory.
+        ed.open_dired(dir.clone());
+        let nested_row = ed
+            .buffer
+            .lines
+            .iter()
+            .position(|line| line.iter().collect::<String>().contains("nested"))
+            .unwrap();
+        while ed.buffer.point.row < nested_row {
+            ed.buffer.move_vertical(1);
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(
+            ed.buffer.dired_dir.as_deref(),
+            Some(dir.join("nested").canonicalize().unwrap().as_path())
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_rejects_edits() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+
+        for c in "xx".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::code(KeyCode::Backspace));
+        assert!(!ed.buffer.modified);
+        let text: String = ed
+            .buffer
+            .lines
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect();
+        assert!(text.contains("note.txt"));
+        assert_eq!(ed.message, "Text is read-only");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn m_x_dired_opens_the_listing_immediately() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
+        fs::write(dir.join("note.txt"), "note").unwrap();
+        let mut ed = editor_in(&dir, "");
+
+        ed.start_mx();
+        ed.minibuffer.as_mut().unwrap().set_text("dired");
+        ed.complete(true);
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("dired"));
+        ed.handle_key(Key::code(KeyCode::Enter));
+
+        assert!(ed.minibuffer.is_none(), "no directory prompt is shown");
+        assert_eq!(
+            ed.buffer.dired_dir.as_deref(),
+            Some(dir.canonicalize().unwrap().as_path()),
+            "M-x dired lists the current buffer's directory"
+        );
+        let text: String = ed
+            .buffer
+            .lines
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect();
+        assert!(text.contains("note.txt"));
+        assert!(text.contains("sub/"));
+
+        // Inside a listing, M-x dired re-lists the same directory.
+        ed.buffer.point = Point::new(0, 0);
+        ed.start_mx();
+        ed.minibuffer.as_mut().unwrap().set_text("dired");
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(
+            ed.buffer.dired_dir.as_deref(),
+            Some(dir.canonicalize().unwrap().as_path())
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_lists_dot_rows_and_navigates_with_ret() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/deep.txt"), "d").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.join("sub").canonicalize().unwrap());
+
+        let text: String = ed
+            .buffer
+            .lines
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.lines().any(|l| l.trim_end().ends_with("./")));
+        assert!(text.lines().any(|l| l.trim_end().ends_with("../")));
+
+        // RET on ".." moves to the parent directory.
+        while !ed.buffer.lines[ed.buffer.point.row]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .ends_with("../")
+        {
+            ed.buffer.move_vertical(1);
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(
+            ed.buffer.dired_dir.as_deref(),
+            Some(dir.canonicalize().unwrap().as_path())
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_mark_unmark_and_delete() {
+        let dir = temp_dir();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        fs::create_dir_all(dir.join("empty-sub")).unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+        let canonical = dir.canonicalize().unwrap();
+
+        // Flag a.txt and the empty directory, then delete both with `x`.
+        for target in ["a.txt", "empty-sub"] {
+            let row = ed
+                .buffer
+                .lines
+                .iter()
+                .position(|line| line.iter().collect::<String>().contains(target))
+                .unwrap();
+            ed.buffer.point = Point::new(row, 0);
+            ed.handle_key(Key::ch('d'));
+        }
+        let flagged: Vec<bool> = ed
+            .buffer
+            .lines
+            .iter()
+            .skip(1)
+            .map(|line| line.first() == Some(&'D'))
+            .collect();
+        assert_eq!(flagged.iter().filter(|f| **f).count(), 2);
+
+        ed.handle_key(Key::ch('x'));
+        assert!(!canonical.join("a.txt").exists());
+        assert!(!canonical.join("empty-sub").exists());
+        assert!(canonical.join("b.txt").exists());
+        assert!(ed.message.contains("Deleted 2"));
+        // The refresh cleared the flags.
+        assert!(ed
+            .buffer
+            .lines
+            .iter()
+            .all(|line| line.first() != Some(&'D')));
+
+        // `m` / `u` toggle marks without deleting anything.
+        ed.buffer.point = Point::new(1, 0);
+        ed.handle_key(Key::ch('m'));
+        assert_eq!(ed.buffer.lines[1].first(), Some(&'*'));
+        ed.handle_key(Key::ch('u'));
+        assert_eq!(ed.buffer.lines[1].first(), Some(&' '));
+
+        // Flag and then clear everything with `U`.
+        ed.handle_key(Key::ch('d'));
+        ed.handle_key(Key::ch('U'));
+        assert!(ed
+            .buffer
+            .lines
+            .iter()
+            .all(|line| line.first() != Some(&'D')));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_refresh_and_parent() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/deep.txt"), "d").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.join("sub").canonicalize().unwrap());
+
+        ed.handle_key(Key::ch('^'));
+        assert_eq!(
+            ed.buffer.dired_dir.as_deref(),
+            Some(dir.canonicalize().unwrap().as_path())
+        );
+
+        fs::write(dir.join("fresh.txt"), "new").unwrap();
+        ed.handle_key(Key::ch('g'));
+        let text: String = ed
+            .buffer
+            .lines
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect();
+        assert!(text.contains("fresh.txt"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_q_closes_the_tab() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.new_tab();
+        ed.open_dired(dir.clone());
+        assert_eq!(ed.tab_count(), 2);
+        ed.handle_key(Key::ch('q'));
+        assert_eq!(ed.tab_count(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opening_a_directory_at_startup_opens_dired() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let ed = Editor::open(Some(dir.clone()), Config::default()).unwrap();
+        assert!(ed.buffer.dired_dir.is_some());
+        let text: String = ed
+            .buffer
+            .lines
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect();
+        assert!(text.contains("note.txt"));
         fs::remove_dir_all(&dir).ok();
     }
 

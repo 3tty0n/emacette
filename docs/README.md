@@ -5,7 +5,8 @@ The documentation is split by audience.
 ## User guide
 
 How to install and use emacette: key bindings, commands, configuration,
-languages, completion, spelling, language servers, git commits, tabs, and tmux.
+languages, completion, spelling, language servers, git commits, tabs, dired,
+and tmux.
 
 → [User guide](user/README.md)
 

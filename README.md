@@ -41,6 +41,7 @@ Requires Rust 1.74 or newer. See [Installation](docs/user/install.md) for
 ```sh
 emacette                 # scratch buffer
 emacette FILE            # open or create a file
+emacette DIR             # list a directory (dired)
 emacette +42 FILE        # start at line 42
 emacette --help          # print the key bindings
 ```
@@ -81,6 +82,8 @@ A few keys to get going:
 - Multiple tabs, each with its own window layout, and a tab bar.
 - Window splits (`C-x 2`, `C-x 3`) with independent cursors and scrolling;
   each pane can show its own file; `C-x C-f` does not create a tab.
+- Dired-style directory listings: open a directory and navigate it with
+  `RET`, `g`, and `^`.
 - Auto-indent and automatic delimiter pairs, plus rainbow parentheses in Lisp
   modes.
 - Line numbers, trailing-whitespace highlighting, horizontal scrolling, soft

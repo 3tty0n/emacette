@@ -16,8 +16,9 @@ above the mode line. The list updates while you type.
 - If no menu is open, `TAB` extends the input to the longest common prefix.
 - Editing, deleting, or moving the cursor resets the cycle and refreshes the
   list.
-- `RET` accepts the current input. In `find-file` and `write-file`, `RET` on
-  an existing directory moves into it and lists its contents.
+- `RET` accepts the current input. In `find-file`, `RET` on an existing
+  directory opens a [dired](dired.md) listing; in `write-file` it stays in the
+  prompt so the file name can be completed inside that directory.
 - A unique candidate is selected with `TAB`, but opening a prompt does not
   insert it automatically.
 
@@ -28,8 +29,10 @@ above the mode line. The list updates while you type.
 - `.`, `..`, and hidden files (when the input starts with `.`) are supported.
 - Directory candidates end with `/`.
 - `TAB` is breadth first: it cycles entries in the current directory before
-  entering a subdirectory, so siblings stay selectable. `RET` enters the
-  selected directory.
+  entering a subdirectory, so siblings stay selectable. When browsing a
+  directory (the name part is empty), `./` and `../` are offered too, so you
+  can move up from the menu.
+- `RET` on a directory opens its [dired](dired.md) listing.
 
 ### Command completion
 

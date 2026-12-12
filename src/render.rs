@@ -1188,7 +1188,11 @@ fn build_modeline(editor: &Editor) -> String {
     } else {
         format!("{}%", editor.view.top * 100 / line_count.max(1))
     };
-    let mode = editor.mode.name();
+    let mode = if editor.buffer.dired_dir.is_some() {
+        "Dired"
+    } else {
+        editor.mode.name()
+    };
     let eol = editor.buffer.line_ending.name();
     let mut flags = String::new();
     if editor.settings.auto_fill {

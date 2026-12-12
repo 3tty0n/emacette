@@ -5,6 +5,8 @@
 
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub type Line = Vec<char>;
@@ -108,6 +110,14 @@ struct Change {
     new: Vec<Line>,
 }
 
+/// One row of a dired-style listing, kept alongside the rendered text so
+/// keys can resolve the row at point without parsing the display columns.
+#[derive(Clone, Debug)]
+pub struct DiredEntry {
+    pub name: String,
+    pub is_dir: bool,
+}
+
 #[derive(Clone, Debug)]
 struct UndoGroup {
     changes: Vec<Change>,
@@ -126,6 +136,10 @@ pub struct Buffer {
     /// ordinary typing does not replace it.
     mark_active: bool,
     pub path: Option<PathBuf>,
+    /// For dired-style listings: the directory this buffer lists.
+    pub dired_dir: Option<PathBuf>,
+    /// For dired-style listings: the entries in row order, header excluded.
+    pub dired_entries: Vec<DiredEntry>,
     pub modified: bool,
     pub line_ending: LineEnding,
     /// Bumped on every change; used to invalidate syntax highlighting.
@@ -193,6 +207,8 @@ impl Buffer {
             mark: None,
             mark_active: false,
             path,
+            dired_dir: None,
+            dired_entries: Vec::new(),
             modified: false,
             line_ending: if crlf {
                 LineEnding::Crlf
@@ -226,6 +242,75 @@ impl Buffer {
         Ok(Self::from_text(&text, Some(path.to_path_buf())))
     }
 
+    /// Build a dired-style listing of `dir`.  Row 0 is the header, the next
+    /// rows are `.`, `..`, and the directory's entries sorted by name, each
+    /// rendered as `mark permissions size mtime name`.  Directories end with
+    /// `/`.  The buffer's path is the directory itself, `dired_dir` marks it
+    /// as a listing, and `dired_entries` mirrors rows 1.. in order.
+    pub fn dired(dir: &Path) -> io::Result<Self> {
+        let mut rows: Vec<(String, bool, Option<fs::Metadata>)> = Vec::new();
+        rows.push((".".to_string(), true, fs::metadata(dir).ok()));
+        rows.push((
+            "..".to_string(),
+            true,
+            dir.parent().and_then(|p| fs::metadata(p).ok()),
+        ));
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            let meta = fs::metadata(&path).ok();
+            rows.push((name, is_dir, meta));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut text = String::new();
+        text.push_str(&format!("  {}:\n", dir.display()));
+        for (name, is_dir, meta) in &rows {
+            text.push_str(&dired_row(' ', name, *is_dir, meta.as_ref()));
+            text.push('\n');
+        }
+        let mut buffer = Self::from_text(&text, Some(dir.to_path_buf()));
+        buffer.dired_dir = Some(dir.to_path_buf());
+        buffer.dired_entries = rows
+            .into_iter()
+            .map(|(name, is_dir, _)| DiredEntry { name, is_dir })
+            .collect();
+        if !buffer.dired_entries.is_empty() {
+            // Start on the first entry, skipping the header row.
+            buffer.point.row = 1;
+        }
+        Ok(buffer)
+    }
+
+    /// The dired entry for buffer row `row` (`None` for the header and for
+    /// rows past the listing).
+    pub fn dired_row(&self, row: usize) -> Option<&DiredEntry> {
+        row.checked_sub(1)
+            .and_then(|index| self.dired_entries.get(index))
+    }
+
+    /// Set the leading mark character of the dired row at `row`.  Marks are
+    /// kept in the rendered text (`*` = marked, `D` = flagged for deletion).
+    pub fn dired_set_mark(&mut self, row: usize, mark: char) -> bool {
+        if self.dired_dir.is_none() {
+            return false;
+        }
+        let Some(line) = self.lines.get_mut(row) else {
+            return false;
+        };
+        if line.first().is_some_and(|c| *c == mark) {
+            return false;
+        }
+        if let Some(first) = line.first_mut() {
+            *first = mark;
+        }
+        self.version += 1;
+        self.dirty_from = 0;
+        true
+    }
+
     // ---------------------------------------------------------------- info
 
     pub fn line_count(&self) -> usize {
@@ -241,7 +326,13 @@ impl Buffer {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "*scratch*".to_string())
+            .unwrap_or_else(|| {
+                if self.dired_dir.is_some() {
+                    "/".to_string()
+                } else {
+                    "*scratch*".to_string()
+                }
+            })
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -1092,6 +1183,80 @@ fn apply_case(text: &str, op: CaseOp) -> String {
             out
         }
     }
+}
+
+/// One rendered dired row: `mark permissions size mtime name/`.
+fn dired_row(mark: char, name: &str, is_dir: bool, meta: Option<&fs::Metadata>) -> String {
+    let (perms, size, mtime) = match meta {
+        Some(meta) => (
+            mode_string(is_dir, &meta.permissions()),
+            if is_dir {
+                "-".to_string()
+            } else {
+                meta.len().to_string()
+            },
+            timestamp_string(meta.modified()),
+        ),
+        None => ("----------".to_string(), "-".to_string(), "-".to_string()),
+    };
+    let slash = if is_dir { "/" } else { "" };
+    format!("{mark} {perms} {size:>7} {mtime:<16} {name}{slash}")
+}
+
+/// `-rwxr-xr-x`-style permissions, without setuid/sticky bits.
+#[cfg(unix)]
+fn mode_string(is_dir: bool, permissions: &fs::Permissions) -> String {
+    let mode = permissions.mode();
+    let mut out = String::with_capacity(10);
+    out.push(if is_dir { 'd' } else { '-' });
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 0o7;
+        out.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+        out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn mode_string(is_dir: bool, _permissions: &fs::Permissions) -> String {
+    if is_dir {
+        "d---------".to_string()
+    } else {
+        "----------".to_string()
+    }
+}
+
+/// UTC mtime as `YYYY-MM-DD HH:MM`; std has no local-time conversion.
+fn timestamp_string(modified: io::Result<std::time::SystemTime>) -> String {
+    let secs = modified
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60
+    )
+}
+
+/// Days since the Unix epoch to a civil date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let year_of_era = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = doe - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
 }
 
 #[cfg(test)]

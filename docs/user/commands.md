@@ -9,6 +9,8 @@ minibuffer completion, and [Spelling](spelling.md) for spell checking.
 
 - `find-file` — show a file in the current window, reusing its buffer if it
   is already open. Does not create a tab.
+- `dired` — list the current buffer's directory as a [dired](dired.md)
+  listing, right away.
 - `save-buffer` — save the current buffer.
 - `write-file` — write the buffer to a different file.
 - `revert-buffer` — reload the file from disk.
