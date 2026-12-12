@@ -2496,6 +2496,25 @@ impl Editor {
         };
         let text = mb.text();
         let trimmed = text.trim().to_string();
+        // In file prompts, RET on an existing directory moves into it instead
+        // of trying to open it as a file.
+        if matches!(
+            &mb.kind,
+            PromptKind::FindFile | PromptKind::WriteFile { .. }
+        ) && !trimmed.is_empty()
+        {
+            let path = self.resolve_path(&trimmed);
+            if path.is_dir() {
+                let input = if trimmed.ends_with('/') {
+                    trimmed
+                } else {
+                    format!("{trimmed}/")
+                };
+                self.minibuffer = Some(Minibuffer::new(mb.prompt, mb.kind, &input));
+                self.prime_completion();
+                return;
+            }
+        }
         match mb.kind {
             PromptKind::Mx => {
                 if trimmed.is_empty() {
@@ -2550,17 +2569,11 @@ impl Editor {
         let Some(kind) = self.minibuffer.as_ref().map(|m| m.kind.clone()) else {
             return;
         };
-        let directory_input = matches!(kind, PromptKind::FindFile | PromptKind::WriteFile { .. })
-            && self
-                .minibuffer
-                .as_ref()
-                .is_some_and(|mb| mb.text().ends_with('/'));
-        let listing = self
-            .minibuffer
-            .as_ref()
-            .and_then(|mb| mb.completion.as_ref())
-            .is_some_and(|completion| completion.directory_listing);
-        if (!directory_input || listing) && self.cycle_completion(forward) {
+        // Keep cycling the candidates of the current directory before doing
+        // anything else, even when the selected candidate ends with `/`.
+        // Moving into a subdirectory is a separate action (RET), so siblings
+        // are offered first.
+        if self.cycle_completion(forward) {
             return;
         }
         match kind {
@@ -2626,7 +2639,6 @@ impl Editor {
         let candidate = state.candidates[selected].clone();
         mb.set_text(&candidate);
         state.index = Some(selected);
-        state.directory_listing = false;
         let hint = format!(
             "[{}/{}] {}",
             selected + 1,
@@ -2662,7 +2674,6 @@ impl Editor {
                 let candidate = state.candidates[selected].clone();
                 mb.set_text(&candidate);
                 state.index = Some(selected);
-                state.directory_listing = false;
                 let hint = format!(
                     "[{}/{}] {}",
                     selected + 1,
@@ -2681,13 +2692,7 @@ impl Editor {
     /// Insert the shared prefix of `candidates`.  `candidates` are the exact
     /// strings to put in the minibuffer (file names, complete paths, or
     /// command names).
-    fn offer_completions(
-        &mut self,
-        candidates: Vec<String>,
-        noun: &str,
-        directory_listing: bool,
-        advance: bool,
-    ) {
+    fn offer_completions(&mut self, candidates: Vec<String>, noun: &str, advance: bool) {
         let Some(mb) = self.minibuffer.as_mut() else {
             return;
         };
@@ -2712,7 +2717,6 @@ impl Editor {
         mb.completion = Some(CompletionState {
             candidates: candidates.clone(),
             index: None,
-            directory_listing,
         });
         let label = if candidates.len() == 1 {
             noun.trim_end_matches('s')
@@ -2737,24 +2741,17 @@ impl Editor {
             .map(|(name, _)| (*name).to_string())
             .filter(|name| name.starts_with(&text))
             .collect();
-        self.offer_completions(candidates, "commands", false, advance);
+        self.offer_completions(candidates, "commands", advance);
     }
 
     fn complete_path(&mut self, advance: bool) {
         let base_dir = self.buffer.dir();
         let raw = {
-            let Some(mb) = self.minibuffer.as_mut() else {
+            let Some(mb) = self.minibuffer.as_ref() else {
                 return;
             };
-            let raw = mb.text();
-            // A directory candidate ends in `/`; the next Tab should list
-            // its contents rather than cycle through the parent's siblings.
-            if raw.ends_with('/') {
-                mb.reset_completion();
-            }
-            raw
+            mb.text()
         };
-        let listing = raw.ends_with('/');
         let (dir_part, name_part) = match raw.rfind('/') {
             Some(i) => (&raw[..=i], &raw[i + 1..]),
             None => ("", raw.as_str()),
@@ -2801,7 +2798,7 @@ impl Editor {
             .into_iter()
             .map(|(name, is_dir)| format!("{dir_part}{name}{}", if is_dir { "/" } else { "" }))
             .collect();
-        self.offer_completions(candidates, "candidates", listing, advance);
+        self.offer_completions(candidates, "candidates", advance);
     }
 
     fn resolve_path(&self, input: &str) -> PathBuf {
@@ -3245,7 +3242,6 @@ mod tests {
         assert_eq!(mb.text(), format!("{}/", dir.display()));
         let candidates = &mb.completion.as_ref().unwrap().candidates;
         assert!(candidates.iter().any(|name| name.ends_with("alpha.txt")));
-        assert!(mb.completion.as_ref().unwrap().directory_listing);
 
         ed.handle_key(Key::code(KeyCode::Tab));
         assert!(ed
@@ -3340,7 +3336,7 @@ mod tests {
     }
 
     #[test]
-    fn cycling_into_a_directory_lists_its_contents() {
+    fn tab_cycles_siblings_before_entering_a_directory() {
         let dir = temp_dir();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
@@ -3354,7 +3350,44 @@ mod tests {
         ed.complete(true);
         assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
         ed.complete(true);
-        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/inside.txt"));
+        assert_eq!(
+            ed.minibuffer_text().as_deref(),
+            Some("sun.txt"),
+            "TAB must offer the sibling before descending into sub/"
+        );
+        ed.complete(true);
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enter_moves_into_a_directory_in_find_file() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
+        fs::write(dir.join("sun.txt"), "sun").unwrap();
+        let mut ed = editor_in(&dir, "");
+
+        ed.prompt_find_file();
+        ed.minibuffer.as_mut().unwrap().set_text("su");
+        ed.complete(true);
+        ed.complete(true);
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
+
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(
+            ed.minibuffer_text().as_deref(),
+            Some("sub/"),
+            "RET on a directory keeps the prompt open at that directory"
+        );
+        let mb = ed.minibuffer.as_ref().unwrap();
+        assert!(mb
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .any(|name| name.ends_with("inside.txt")));
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -15,8 +15,6 @@ pub enum PromptKind {
 pub struct CompletionState {
     pub candidates: Vec<String>,
     pub index: Option<usize>,
-    /// The candidates are the contents of the directory in the input.
-    pub directory_listing: bool,
 }
 
 #[derive(Clone, Debug)]

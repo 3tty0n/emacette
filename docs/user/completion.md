@@ -8,15 +8,16 @@ Part of the [emacette user guide](README.md).
 above the mode line. The list updates while you type.
 
 - Opening a prompt lists all matching candidates immediately.
-- `TAB` selects the first candidate, then cycles forward; `S-TAB` cycles
-  backward.
+- `TAB` selects the first candidate, then cycles forward through the
+  current candidate set; `S-TAB` cycles backward.
 - `C-n` / `C-p` (and `Down` / `Up`) select the next / previous candidate
   while the menu is open.
 - `M-n` / `M-p` move through minibuffer history.
 - If no menu is open, `TAB` extends the input to the longest common prefix.
 - Editing, deleting, or moving the cursor resets the cycle and refreshes the
   list.
-- `RET` accepts the current input.
+- `RET` accepts the current input. In `find-file` and `write-file`, `RET` on
+  an existing directory moves into it and lists its contents.
 - A unique candidate is selected with `TAB`, but opening a prompt does not
   insert it automatically.
 
@@ -26,7 +27,9 @@ above the mode line. The list updates while you type.
 - Absolute paths and `~/` paths work.
 - `.`, `..`, and hidden files (when the input starts with `.`) are supported.
 - Directory candidates end with `/`.
-- Pressing `TAB` on a completed directory lists its contents.
+- `TAB` is breadth first: it cycles entries in the current directory before
+  entering a subdirectory, so siblings stay selectable. `RET` enters the
+  selected directory.
 
 ### Command completion
 
