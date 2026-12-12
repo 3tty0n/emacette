@@ -13,6 +13,8 @@ New to emacette? Start with the [quick start](../../README.md#quick-start) and
 - [Installation](install.md) — prebuilt binaries, source installs, and the
   installer.
 - [Key bindings](keys.md) — every key, regions, search, and minibuffer editing.
+- [Rectangles](rectangles.md) — rectangular selection, kill/yank, and string
+  rectangles.
 - [Commands](commands.md) — commands available through `M-x`.
 - [Tabs](tabs.md) — window layouts, new empty tabs, and buffers.
 - [Windows](windows.md) — split the screen and move between panes.

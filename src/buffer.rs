@@ -24,6 +24,26 @@ impl Point {
     }
 }
 
+/// A rectangular selection between two points.  Rows are inclusive; columns
+/// are character columns, with `right` exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rectangle {
+    pub top: usize,
+    pub bottom: usize,
+    pub left: usize,
+    pub right: usize,
+}
+
+impl Rectangle {
+    pub fn width(self) -> usize {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub fn height(self) -> usize {
+        self.bottom - self.top + 1
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEnding {
     Lf,
@@ -61,21 +81,65 @@ pub enum CaseOp {
 }
 
 /// The Emacs-style kill ring. The most recent kill is at `items[0]`.
+///
+/// Kills that are consecutive commands are combined into one entry, so
+/// `C-k C-k` or repeated `M-d` is restored by a single `C-y`.  Forward kills
+/// append and backward kills prepend, as in Emacs.
 #[derive(Clone, Debug, Default)]
 pub struct KillRing {
     items: Vec<String>,
     index: usize,
+    /// Whether the previous command was a kill.
+    last_kill: bool,
+    /// Whether the current command has killed something.
+    killing: bool,
 }
 
 impl KillRing {
-    pub fn push(&mut self, text: &str) {
+    /// Start a command. Kills only combine with the preceding entry when that
+    /// command was also a kill.
+    pub fn begin_command(&mut self) {
+        self.killing = false;
+    }
+
+    /// Finish a command and remember whether it was a kill command.
+    pub fn end_command(&mut self) {
+        self.last_kill = self.killing;
+    }
+
+    /// Record a kill. Consecutive kills extend the newest entry: `before`
+    /// prepends the text (a backward kill), otherwise it is appended.
+    pub fn push_kill(&mut self, text: &str, before: bool) {
+        self.killing = true;
         if text.is_empty() {
             return;
         }
-        if self.items.first().map(|s| s == text).unwrap_or(false) {
-            self.index = 0;
+        if self.last_kill {
+            if let Some(newest) = self.items.first_mut() {
+                if before {
+                    newest.insert_str(0, text);
+                } else {
+                    newest.push_str(text);
+                }
+                self.index = 0;
+                return;
+            }
+        }
+        self.push_entry(text);
+    }
+
+    /// Record a copy (`M-w`). Copies never combine with kills and break a
+    /// running kill chain even when there is nothing to copy.
+    pub fn push_copy(&mut self, text: &str) {
+        self.last_kill = false;
+        self.killing = false;
+        if text.is_empty() {
             return;
         }
+        self.push_entry(text);
+    }
+
+    fn push_entry(&mut self, text: &str) {
         self.items.insert(0, text.to_string());
         if self.items.len() > 100 {
             self.items.truncate(100);
@@ -135,6 +199,10 @@ pub struct Buffer {
     /// explicit region commands, but the range is not highlighted and
     /// ordinary typing does not replace it.
     mark_active: bool,
+    /// Rectangle-mark mode: an active mark selects a rectangle instead of a
+    /// contiguous region.  The mode stays on after killing a rectangle so the
+    /// next yank can restore it.
+    rectangle_mode: bool,
     pub path: Option<PathBuf>,
     /// For dired-style listings: the directory this buffer lists.
     pub dired_dir: Option<PathBuf>,
@@ -206,6 +274,7 @@ impl Buffer {
             point: Point::default(),
             mark: None,
             mark_active: false,
+            rectangle_mode: false,
             path,
             dired_dir: None,
             dired_entries: Vec::new(),
@@ -380,7 +449,7 @@ impl Buffer {
 
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
         let text = self.render_text();
-        fs::write(path, text.as_bytes())?;
+        write_file(path, text.as_bytes())?;
         self.path = Some(path.to_path_buf());
         self.modified = false;
         self.saved_text = text;
@@ -389,6 +458,11 @@ impl Buffer {
 
     /// True when the buffer text differs from the last loaded/saved text.
     pub fn has_unsaved_changes(&self) -> bool {
+        // Dired listings are generated from the filesystem and can never be
+        // saved, so a mark or a refresh is not unsaved work.
+        if self.dired_dir.is_some() {
+            return false;
+        }
         self.render_text() != self.saved_text
     }
 
@@ -922,9 +996,10 @@ impl Buffer {
     // ------------------------------------------------------- kill / yank
 
     /// The highlighted, *active* region. An inactive mark is not a region,
-    /// even though point and mark may differ.
+    /// even though point and mark may differ. Rectangle selections are
+    /// reported by `rectangle()` instead.
     pub fn region(&self) -> Option<(Point, Point)> {
-        if !self.mark_active {
+        if !self.mark_active || self.rectangle_mode {
             return None;
         }
         self.point_mark_range()
@@ -945,6 +1020,63 @@ impl Buffer {
         })
     }
 
+    pub fn rectangle_mode(&self) -> bool {
+        self.rectangle_mode
+    }
+
+    /// Enable rectangle selection with the mark at point, or turn it off.
+    /// Returns whether rectangle mode is now on.
+    pub fn toggle_rectangle_mark(&mut self) -> bool {
+        if self.rectangle_mode {
+            self.rectangle_mode = false;
+            self.deactivate_mark();
+            false
+        } else {
+            self.mark = Some(self.point);
+            self.mark_active = true;
+            self.rectangle_mode = true;
+            self.goal_col = None;
+            true
+        }
+    }
+
+    /// Bounds of the rectangle defined by point and mark.  Explicit rectangle
+    /// commands work with an inactive mark too.  While rectangle mode is on,
+    /// the vertical-movement goal column stands in for point's column so a
+    /// rectangle over short lines keeps its width.
+    pub fn rectangle_bounds(&self) -> Option<Rectangle> {
+        let mark = self.mark?;
+        let point_col = if self.rectangle_mode {
+            self.goal_col.unwrap_or(self.point.col).max(self.point.col)
+        } else {
+            self.point.col
+        };
+        let (top, bottom) = if mark.row <= self.point.row {
+            (mark.row, self.point.row)
+        } else {
+            (self.point.row, mark.row)
+        };
+        let (left, right) = if mark.col <= point_col {
+            (mark.col, point_col)
+        } else {
+            (point_col, mark.col)
+        };
+        Some(Rectangle {
+            top,
+            bottom,
+            left,
+            right,
+        })
+    }
+
+    /// The highlighted rectangle, when rectangle-mark mode has an active mark.
+    pub fn rectangle(&self) -> Option<Rectangle> {
+        if !self.rectangle_mode || !self.mark_active {
+            return None;
+        }
+        self.rectangle_bounds()
+    }
+
     pub fn set_mark(&mut self) {
         self.push_mark(self.point, true);
     }
@@ -954,11 +1086,13 @@ impl Buffer {
     pub fn push_mark(&mut self, point: Point, activate: bool) {
         self.mark = Some(point);
         self.mark_active = activate;
+        self.rectangle_mode = false;
     }
 
     pub fn deactivate_mark(&mut self) {
         self.mark = None;
         self.mark_active = false;
+        self.rectangle_mode = false;
     }
 
     pub fn exchange_point_and_mark(&mut self) -> bool {
@@ -980,10 +1114,14 @@ impl Buffer {
         let Some((start, end)) = self.point_mark_range() else {
             return String::new();
         };
+        // A backward kill (point before mark) prepends when combined with the
+        // previous kill, so repeated kills read in buffer order.
+        let before = self.mark.is_some_and(|mark| self.point < mark);
         let removed = self.delete_range(start, end);
-        kill_ring.push(&removed);
+        kill_ring.push_kill(&removed, before);
         self.mark = None;
         self.mark_active = false;
+        self.rectangle_mode = false;
         removed
     }
 
@@ -992,7 +1130,7 @@ impl Buffer {
             return String::new();
         };
         let text = self.text_between(start, end);
-        kill_ring.push(&text);
+        kill_ring.push_copy(&text);
         text
     }
 
@@ -1004,7 +1142,164 @@ impl Buffer {
         let removed = self.delete_range(start, end);
         self.mark = None;
         self.mark_active = false;
+        self.rectangle_mode = false;
         removed
+    }
+
+    // --------------------------------------------------------- rectangles
+
+    /// Copy the rectangle defined by point and mark into padded lines.
+    pub fn extract_rectangle(&self) -> Option<(Rectangle, Vec<String>)> {
+        let rect = self.rectangle_bounds()?;
+        let width = rect.width();
+        let mut lines = Vec::with_capacity(rect.height());
+        for row in rect.top..=rect.bottom {
+            let line = &self.lines[row];
+            let end = rect.right.min(line.len());
+            let start = rect.left.min(end);
+            let mut text: String = line[start..end].iter().collect();
+            let filled = text.chars().count();
+            text.extend(std::iter::repeat(' ').take(width.saturating_sub(filled)));
+            lines.push(text);
+        }
+        Some((rect, lines))
+    }
+
+    fn delete_rectangle_chars(&mut self, rect: Rectangle) -> usize {
+        let mut deleted = 0;
+        for row in rect.top..=rect.bottom {
+            let (old, start, end) = {
+                let line = &self.lines[row];
+                let end = rect.right.min(line.len());
+                let start = rect.left.min(end);
+                (line.clone(), start, end)
+            };
+            if start == end {
+                continue;
+            }
+            self.lines[row].drain(start..end);
+            self.record(row, vec![old], 1);
+            deleted += end - start;
+        }
+        deleted
+    }
+
+    fn finish_rectangle_selection(&mut self, rect: Rectangle) {
+        self.mark = None;
+        self.mark_active = false;
+        self.point = Point::new(rect.top, rect.left.min(self.lines[rect.top].len()));
+        self.goal_col = None;
+        self.last_yank = None;
+    }
+
+    /// Delete the rectangle and return its padded contents.
+    pub fn kill_rectangle_selection(&mut self) -> Option<(Rectangle, Vec<String>)> {
+        let (rect, lines) = self.extract_rectangle()?;
+        self.delete_rectangle_chars(rect);
+        self.finish_rectangle_selection(rect);
+        Some((rect, lines))
+    }
+
+    /// Delete the rectangle without returning its contents.
+    pub fn delete_rectangle_selection(&mut self) -> Option<Rectangle> {
+        let rect = self.rectangle_bounds()?;
+        self.delete_rectangle_chars(rect);
+        self.finish_rectangle_selection(rect);
+        Some(rect)
+    }
+
+    /// Blank the rectangle with spaces, extending short lines to its right
+    /// edge.  Leaves rectangle-mark mode on.
+    pub fn clear_rectangle_selection(&mut self) -> Option<Rectangle> {
+        let rect = self.rectangle_bounds()?;
+        for row in rect.top..=rect.bottom {
+            let old = self.lines[row].clone();
+            if self.lines[row].len() < rect.right {
+                self.lines[row].resize(rect.right, ' ');
+            }
+            let end = rect.right.min(self.lines[row].len());
+            let start = rect.left.min(end);
+            for c in &mut self.lines[row][start..end] {
+                *c = ' ';
+            }
+            if self.lines[row] != old {
+                self.record(row, vec![old], 1);
+            }
+        }
+        self.finish_rectangle_selection(rect);
+        Some(rect)
+    }
+
+    /// Insert spaces across the rectangle's width, pushing existing text to
+    /// the right.  Leaves rectangle-mark mode on.
+    pub fn open_rectangle_selection(&mut self) -> Option<Rectangle> {
+        let rect = self.rectangle_bounds()?;
+        let width = rect.width();
+        for row in rect.top..=rect.bottom {
+            let old = self.lines[row].clone();
+            if self.lines[row].len() < rect.left {
+                self.lines[row].resize(rect.left, ' ');
+            }
+            for _ in 0..width {
+                self.lines[row].insert(rect.left, ' ');
+            }
+            if width > 0 {
+                self.record(row, vec![old], 1);
+            }
+        }
+        self.finish_rectangle_selection(rect);
+        Some(rect)
+    }
+
+    /// Insert rectangle `lines` at `start`, padding short lines with spaces.
+    /// Rows are appended when the rectangle extends below the buffer.
+    pub fn insert_rectangle_at(&mut self, start: Point, lines: &[String]) -> bool {
+        if lines.is_empty() {
+            return false;
+        }
+        let width = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        if width == 0 {
+            return false;
+        }
+        let start_row = start.row.min(self.lines.len().saturating_sub(1));
+        let col = start.col;
+        let original_len = self.lines.len();
+        let end_row = start_row + lines.len();
+        if end_row > original_len {
+            self.lines.resize(end_row, Vec::new());
+        }
+        for (offset, text) in lines.iter().enumerate() {
+            let row = start_row + offset;
+            let old = if row < original_len {
+                Some(self.lines[row].clone())
+            } else {
+                None
+            };
+            let mut text = text.clone();
+            let filled = text.chars().count();
+            if filled < width {
+                text.extend(std::iter::repeat(' ').take(width - filled));
+            }
+            if self.lines[row].len() < col {
+                self.lines[row].resize(col, ' ');
+            }
+            self.lines[row].splice(col..col, text.chars());
+            if let Some(old) = old {
+                self.record(row, vec![old], 1);
+            }
+        }
+        if end_row > original_len {
+            let count = end_row - original_len;
+            self.record(original_len, Vec::new(), count);
+        }
+        self.point = Point::new(start_row, col + width);
+        self.goal_col = None;
+        self.last_yank = None;
+        true
     }
 
     pub fn kill_line(&mut self, kill_ring: &mut KillRing) -> String {
@@ -1015,7 +1310,7 @@ impl Buffer {
             let removed: String = old[col..].iter().copied().collect();
             self.lines[row].truncate(col);
             self.record(row, vec![old], 1);
-            kill_ring.push(&removed);
+            kill_ring.push_kill(&removed, false);
             self.goal_col = None;
             removed
         } else if row + 1 < self.lines.len() {
@@ -1024,10 +1319,13 @@ impl Buffer {
             self.lines[row].extend(next);
             self.lines.remove(row + 1);
             self.record(row, old, 1);
-            kill_ring.push("\n");
+            kill_ring.push_kill("\n", false);
             self.goal_col = None;
             "\n".to_string()
         } else {
+            // Still a kill command: a following kill should combine with the
+            // (empty) newest entry rather than start a new one.
+            kill_ring.push_kill("", false);
             String::new()
         }
     }
@@ -1035,14 +1333,14 @@ impl Buffer {
     pub fn kill_word_forward(&mut self, kill_ring: &mut KillRing) -> String {
         let end = self.word_forward_point();
         let removed = self.delete_range(self.point, end);
-        kill_ring.push(&removed);
+        kill_ring.push_kill(&removed, false);
         removed
     }
 
     pub fn kill_word_backward(&mut self, kill_ring: &mut KillRing) -> String {
         let start = self.word_backward_point();
         let removed = self.delete_range(start, self.point);
-        kill_ring.push(&removed);
+        kill_ring.push_kill(&removed, true);
         removed
     }
 
@@ -1154,6 +1452,115 @@ impl Buffer {
 fn clamp_point(p: Point, lines: &[Line]) -> Point {
     let row = p.row.min(lines.len().saturating_sub(1));
     Point::new(row, p.col.min(lines[row].len()))
+}
+
+/// Write `bytes` to `path` atomically.
+///
+/// The data goes to a temporary file in the same directory and is renamed
+/// over the target, so a crash, a full disk, or a killed process leaves the
+/// original file intact instead of truncated.  The target's permissions are
+/// kept.  Saving through a symlink updates the linked file, not the link.
+fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = fs::canonicalize(path)?;
+            let meta = fs::metadata(&target)?;
+            if !meta.file_type().is_file() {
+                // A link to a device or FIFO: write through both.
+                return fs::write(path, bytes);
+            }
+            // Renaming over a read-only file must not bypass its mode.
+            fs::OpenOptions::new().write(true).open(&target)?;
+            target
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            // Devices, FIFOs and sockets: renaming over them would replace
+            // them with a regular file, so write through them instead.
+            return fs::write(path, bytes);
+        }
+        Ok(_) => {
+            // Match the permission a plain write would need: renaming over a
+            // read-only file must not bypass its mode.
+            fs::OpenOptions::new().write(true).open(path)?;
+            path.to_path_buf()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    match write_atomic(&target, bytes) {
+        Ok(()) => Ok(()),
+        // A writable file in a read-only directory can still be written in
+        // place even though the temporary file cannot be created.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let Some(dir) = target.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file has no parent directory",
+        ));
+    };
+    let Some(name) = target.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file has no name",
+        ));
+    };
+    let mut temp = None;
+    for attempt in 0..100u32 {
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(format!(".emacette{}-{attempt}", std::process::id()));
+        let temp_path = dir.join(temp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => {
+                temp = Some((temp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((temp_path, mut file)) = temp else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "cannot create a temporary file",
+        ));
+    };
+    let written = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    // Keep the target's permissions; new files keep the umask default.
+    if let Ok(meta) = fs::metadata(target) {
+        let _ = fs::set_permissions(&temp_path, meta.permissions());
+    }
+    if let Err(e) = fs::rename(&temp_path, target) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        // Make the rename itself durable.
+        if let Ok(dir_file) = fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn is_word_char(c: char) -> bool {
@@ -1287,11 +1694,92 @@ mod tests {
         let mut buf = buffer("a\r\nb\r\n");
         assert_eq!(buf.line_ending, LineEnding::Crlf);
         assert_eq!(buf.render_text(), "a\r\nb\r\n");
-        buf.save_as(Path::new("/tmp/emacette-crlf-test.txt"))
-            .unwrap();
-        let raw = std::fs::read("/tmp/emacette-crlf-test.txt").unwrap();
+        let path = save_test_dir("crlf").join("crlf.txt");
+        buf.save_as(&path).unwrap();
+        let raw = std::fs::read(&path).unwrap();
         assert_eq!(raw, b"a\r\nb\r\n");
-        let _ = std::fs::remove_file("/tmp/emacette-crlf-test.txt");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn save_test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("emacette-save-{}-{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn atomic_save_preserves_permissions_and_leaves_no_temp_file() {
+        let dir = save_test_dir("permissions");
+        let path = dir.join("file.txt");
+        fs::write(&path, "old").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let mut buf = Buffer::from_text("new", Some(path.clone()));
+        buf.save().unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(dir_names(&dir), vec!["file.txt".to_string()]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_writes_through_symlinks() {
+        let dir = save_test_dir("symlink");
+        let real = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        fs::write(&real, "old").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut buf = Buffer::from_text("new", Some(link.clone()));
+        buf.save().unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            dir_names(&dir),
+            vec!["link.txt".to_string(), "real.txt".to_string()]
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_read_only_file_fails_without_truncating_it() {
+        let dir = save_test_dir("readonly");
+        let path = dir.join("file.txt");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let mut buf = Buffer::from_text("new", Some(path.clone()));
+        assert!(buf.save().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1442,16 +1930,194 @@ mod tests {
         assert!(buf.point_mark_range().is_none());
     }
 
+    fn select_rectangle(buf: &mut Buffer, from: Point, to: Point) {
+        buf.point = from;
+        assert!(buf.toggle_rectangle_mark());
+        buf.point = to;
+    }
+
+    #[test]
+    fn rectangle_extraction_pads_short_lines() {
+        let mut buf = buffer("abcdef\nxy\n123456");
+        select_rectangle(&mut buf, Point::new(0, 2), Point::new(2, 5));
+        assert!(buf.rectangle_mode());
+        assert_eq!(buf.region(), None);
+        assert_eq!(
+            buf.rectangle(),
+            Some(Rectangle {
+                top: 0,
+                bottom: 2,
+                left: 2,
+                right: 5,
+            })
+        );
+        let (rect, lines) = buf.extract_rectangle().unwrap();
+        assert_eq!(rect, buf.rectangle().unwrap());
+        assert_eq!(lines, vec!["cde", "   ", "345"]);
+    }
+
+    #[test]
+    fn rectangle_keeps_its_width_over_short_lines() {
+        let mut buf = buffer("abcdef\nx");
+        buf.point = Point::new(0, 5);
+        assert!(buf.toggle_rectangle_mark());
+        buf.point = Point::new(0, 6);
+        buf.move_vertical(1);
+        assert_eq!(buf.point, Point::new(1, 1));
+        let (rect, lines) = buf.extract_rectangle().unwrap();
+        assert_eq!(
+            rect,
+            Rectangle {
+                top: 0,
+                bottom: 1,
+                left: 5,
+                right: 6,
+            }
+        );
+        assert_eq!(lines, vec!["f", " "]);
+    }
+
+    #[test]
+    fn killing_a_rectangle_is_one_undoable_change() {
+        let mut buf = buffer("abcdef\nghijkl\nmnopqr");
+        select_rectangle(&mut buf, Point::new(0, 1), Point::new(1, 3));
+        buf.begin_command();
+        let (rect, lines) = buf.kill_rectangle_selection().unwrap();
+        buf.end_command(None);
+
+        assert_eq!(
+            rect,
+            Rectangle {
+                top: 0,
+                bottom: 1,
+                left: 1,
+                right: 3,
+            }
+        );
+        assert_eq!(lines, vec!["bc", "hi"]);
+        assert_eq!(buf.text(), "adef\ngjkl\nmnopqr");
+        assert_eq!(buf.point, Point::new(0, 1));
+        assert!(buf.mark.is_none());
+        assert!(buf.rectangle_mode());
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "abcdef\nghijkl\nmnopqr");
+    }
+
+    #[test]
+    fn inserting_a_rectangle_pads_and_appends_rows() {
+        let mut buf = buffer("last");
+        buf.begin_command();
+        assert!(buf.insert_rectangle_at(
+            Point::new(0, 2),
+            &["A".to_string(), "B".to_string(), "C".to_string()],
+        ));
+        buf.end_command(None);
+        assert_eq!(buf.text(), "laAst\n  B\n  C");
+        assert_eq!(buf.point, Point::new(0, 3));
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "last");
+    }
+
+    #[test]
+    fn clearing_and_opening_a_rectangle_edit_each_row() {
+        let mut buf = buffer("abcdef\nxy");
+        select_rectangle(&mut buf, Point::new(0, 1), Point::new(1, 3));
+        buf.begin_command();
+        buf.clear_rectangle_selection().unwrap();
+        buf.end_command(None);
+        assert_eq!(buf.text(), "a  def\nx  ");
+
+        let mut buf = buffer("abcdef\nxy");
+        select_rectangle(&mut buf, Point::new(0, 1), Point::new(1, 3));
+        buf.begin_command();
+        buf.open_rectangle_selection().unwrap();
+        buf.end_command(None);
+        assert_eq!(buf.text(), "a  bcdef\nx  y");
+    }
+
     #[test]
     fn yank_pop_cycles_kill_ring() {
         let mut buf = buffer("");
         let mut kill_ring = KillRing::default();
-        kill_ring.push("one");
-        kill_ring.push("two");
+        kill_ring.push_copy("one");
+        kill_ring.push_copy("two");
         assert!(buf.yank(&mut kill_ring));
         assert_eq!(buf.text(), "two");
         assert!(buf.yank_pop(&mut kill_ring));
         assert_eq!(buf.text(), "one");
+    }
+
+    fn kill_command(ring: &mut KillRing, run: impl FnOnce(&mut KillRing)) {
+        ring.begin_command();
+        run(ring);
+        ring.end_command();
+    }
+
+    #[test]
+    fn consecutive_forward_kills_are_appended() {
+        let mut buf = buffer("one\ntwo\nthree");
+        let mut ring = KillRing::default();
+        for _ in 0..3 {
+            kill_command(&mut ring, |ring| {
+                buf.kill_line(ring);
+            });
+        }
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.current(), Some("one\ntwo"));
+        buf.yank(&mut ring);
+        assert_eq!(buf.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn consecutive_backward_kills_are_prepended() {
+        let mut buf = buffer("one two three");
+        let mut ring = KillRing::default();
+        buf.point = Point::new(0, 7);
+        kill_command(&mut ring, |ring| {
+            buf.kill_word_backward(ring);
+        });
+        kill_command(&mut ring, |ring| {
+            buf.kill_word_backward(ring);
+        });
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.current(), Some("one two"));
+    }
+
+    #[test]
+    fn a_non_kill_command_breaks_the_chain() {
+        let mut buf = buffer("one\ntwo\nthree");
+        let mut ring = KillRing::default();
+        kill_command(&mut ring, |ring| {
+            buf.kill_line(ring);
+        });
+        kill_command(&mut ring, |_ring| {});
+        buf.set_point(Point::new(1, 0));
+        kill_command(&mut ring, |ring| {
+            buf.kill_line(ring);
+        });
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.current(), Some("two"));
+    }
+
+    #[test]
+    fn copying_breaks_the_kill_chain() {
+        let mut buf = buffer("one\ntwo\nthree");
+        let mut ring = KillRing::default();
+        kill_command(&mut ring, |ring| {
+            buf.kill_line(ring);
+        });
+        buf.set_point(Point::new(1, 0));
+        buf.set_mark();
+        buf.set_point(Point::new(1, 3));
+        ring.begin_command();
+        assert_eq!(buf.copy_region(&mut ring), "two");
+        ring.end_command();
+        buf.set_point(Point::new(1, 0));
+        kill_command(&mut ring, |ring| {
+            buf.kill_line(ring);
+        });
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.current(), Some("two"));
     }
 
     #[test]

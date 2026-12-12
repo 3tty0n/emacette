@@ -34,7 +34,7 @@ enum ParsedArgs {
     Help,
     Version,
     Run {
-        file: Option<PathBuf>,
+        files: Vec<PathBuf>,
         line: Option<usize>,
     },
 }
@@ -49,7 +49,7 @@ fn parse_args<I>(args: I) -> Result<ParsedArgs, String>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut file: Option<PathBuf> = None;
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut line: Option<usize> = None;
     let mut after_double_dash = false;
 
@@ -77,20 +77,14 @@ where
                 }
             }
         }
-        if file.is_some() {
-            return Err(format!(
-                "unexpected extra argument '{}'",
-                arg.to_string_lossy()
-            ));
-        }
-        file = Some(PathBuf::from(arg));
+        files.push(PathBuf::from(arg));
     }
 
-    Ok(ParsedArgs::Run { file, line })
+    Ok(ParsedArgs::Run { files, line })
 }
 
 fn run() -> Result<i32, String> {
-    let (file, line) = match parse_args(env::args_os().skip(1))? {
+    let (files, line) = match parse_args(env::args_os().skip(1))? {
         ParsedArgs::Help => {
             print_help();
             return Ok(0);
@@ -99,7 +93,7 @@ fn run() -> Result<i32, String> {
             println!("emacette {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
         }
-        ParsedArgs::Run { file, line } => (file, line),
+        ParsedArgs::Run { files, line } => (files, line),
     };
 
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -107,7 +101,7 @@ fn run() -> Result<i32, String> {
     }
 
     let config = Config::load();
-    let mut editor = Editor::open(file, config).map_err(|e| e.to_string())?;
+    let mut editor = Editor::open_files(files, config).map_err(|e| e.to_string())?;
     if let Some(line) = line {
         editor.buffer.move_to_line(line);
     }
@@ -305,9 +299,9 @@ mod tests {
         parse_args(args.iter().map(|arg| OsString::from(*arg)))
     }
 
-    fn run_args(args: &[&str]) -> (Option<PathBuf>, Option<usize>) {
+    fn run_args(args: &[&str]) -> (Vec<PathBuf>, Option<usize>) {
         match parse(args).expect("arguments should parse") {
-            ParsedArgs::Run { file, line } => (file, line),
+            ParsedArgs::Run { files, line } => (files, line),
             other => panic!("expected run arguments, got {other:?}"),
         }
     }
@@ -316,20 +310,33 @@ mod tests {
     fn parses_files_options_and_line_numbers() {
         assert_eq!(
             run_args(&["+42", "note.txt"]),
-            (Some(PathBuf::from("note.txt")), Some(42))
+            (vec![PathBuf::from("note.txt")], Some(42))
         );
-        assert_eq!(run_args(&["-", "+0"]), (Some(PathBuf::from("-")), Some(1)));
-        assert_eq!(run_args(&["--", "-h"]), (Some(PathBuf::from("-h")), None));
+        assert_eq!(run_args(&["-", "+0"]), (vec![PathBuf::from("-")], Some(1)));
+        assert_eq!(run_args(&["--", "-h"]), (vec![PathBuf::from("-h")], None));
         assert!(matches!(parse(&["--help"]), Ok(ParsedArgs::Help)));
         assert!(matches!(parse(&["-V"]), Ok(ParsedArgs::Version)));
     }
 
     #[test]
-    fn rejects_unknown_options_and_extra_arguments() {
+    fn parses_multiple_files() {
+        assert_eq!(
+            run_args(&["+3", "a.txt", "b.txt", "c.txt"]),
+            (
+                vec![
+                    PathBuf::from("a.txt"),
+                    PathBuf::from("b.txt"),
+                    PathBuf::from("c.txt")
+                ],
+                Some(3)
+            )
+        );
+        assert_eq!(run_args(&[]), (Vec::new(), None));
+    }
+
+    #[test]
+    fn rejects_unknown_options() {
         assert!(parse(&["--wat"]).unwrap_err().contains("unknown option"));
-        assert!(parse(&["a.txt", "b.txt"])
-            .unwrap_err()
-            .contains("unexpected extra argument"));
     }
 
     #[cfg(unix)]
@@ -339,8 +346,8 @@ mod tests {
 
         let arg = OsString::from_vec(b"bad-\xff.txt".to_vec());
         match parse_args(vec![arg]).expect("non-UTF-8 paths are valid arguments") {
-            ParsedArgs::Run { file, .. } => {
-                assert_eq!(file.expect("file").as_os_str().as_bytes(), b"bad-\xff.txt");
+            ParsedArgs::Run { files, .. } => {
+                assert_eq!(files[0].as_os_str().as_bytes(), b"bad-\xff.txt");
             }
             other => panic!("expected run arguments, got {other:?}"),
         }
@@ -348,15 +355,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_utf8_extra_argument_is_reported_without_panicking() {
+    fn accepts_non_utf8_extra_file_names() {
         use std::os::unix::ffi::OsStringExt;
 
         let args = vec![
             OsString::from("first.txt"),
             OsString::from_vec(b"second-\xff.txt".to_vec()),
         ];
-        let error = parse_args(args).unwrap_err();
-        assert!(error.contains("unexpected extra argument"));
-        assert!(error.contains('\u{fffd}'));
+        match parse_args(args).expect("non-UTF-8 paths are valid arguments") {
+            ParsedArgs::Run { files, .. } => {
+                assert_eq!(files.len(), 2);
+                assert_eq!(files[1].as_os_str().as_encoded_bytes(), b"second-\xff.txt");
+            }
+            other => panic!("expected run arguments, got {other:?}"),
+        }
     }
 }

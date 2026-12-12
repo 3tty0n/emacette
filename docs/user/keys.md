@@ -13,7 +13,8 @@ Part of the [emacette user guide](README.md).
 ## Files and git
 
 - `C-x C-s` — save the buffer.
-- `C-x C-c` — quit; prompt only when the buffer differs from the last loaded or saved text.
+- `C-x C-c` — quit; prompt only when a buffer differs from the last loaded or
+  saved text. Modified hidden tabs are offered for saving one by one first.
 - `C-x C-w` — write the buffer to a file (save as).
 - `C-x C-f` — find and show a file in the current window (no new tab). `RET`
   on a directory opens a [dired](dired.md) listing.
@@ -21,7 +22,8 @@ Part of the [emacette user guide](README.md).
 - `C-x t 2` — new tab with an empty buffer.
 - `C-x t 0` — close the current tab; `C-x t k` is an alias.
 - `M-<right>` / `M-<left>` — next / previous tab.
-- `C-c C-c` — save and quit, finishing a git commit.
+- `C-c C-c` — save and quit, finishing a git commit. Modified hidden tabs are
+  offered for saving first, as with `C-x C-c`.
 - `C-c C-k` — abort a git commit without saving (prompts only when changed).
 
 ## Windows
@@ -63,7 +65,7 @@ scroll position. `C-x C-f` opens a file in the current pane. See
 - `C-t` — transpose characters.
 - `M-u` / `M-l` / `M-c` — upcase / downcase / capitalise the word or region.
 - `C-o` — open a line below point.
-- `C-/` or `C-_` — undo; `M-x redo` redoes.
+- `C-/` or `C-_` — undo; `C-x C-r` (or `M-x redo`) redoes.
 - `TAB` / `S-TAB` — indent / unindent.
 - `M-;` — comment or uncomment the current line or region.
 - Opening `(`, `[`, `{`, `"`, `'`, and `` ` `` inserts the matching closing
@@ -81,6 +83,31 @@ scroll position. `C-x C-f` opens a file in the current pane. See
 - `C-x h` marks the whole buffer.
 - `C-g` deactivates the mark.
 - The kill ring is shared by all tabs; it is not the system clipboard.
+- Consecutive kill commands (`C-k` `C-k`, repeated `M-d`, …) combine into one
+  kill-ring entry: forward kills append, backward kills prepend, and a single
+  `C-y` restores the whole run. `M-w` starts a separate entry.
+
+## Rectangles
+
+See [Rectangles](rectangles.md) for details and examples.
+
+- `C-x SPC` — start or stop rectangle-mark mode; the mark is set at point.
+  The mode line shows `Rect` while the mode is on.
+- Movement extends the rectangle. It remembers the requested column across
+  short lines, padding them with spaces when the rectangle is copied or yanked.
+- `C-w` / `M-w` — kill / copy the rectangle while rectangle mode is on.
+- `C-y` — yank the last killed rectangle while rectangle mode is on.
+- `C-x r k` / `C-x r M-w` — kill / copy the rectangle explicitly. These work
+  with an ordinary mark and do not require rectangle mode. `C-x r w` is an
+  alias for the copy command.
+- `C-x r d` / `C-x r y` — delete / yank the rectangle.
+- `C-x r t` — insert a string at the rectangle's left edge on every row.
+- `C-x r c` / `C-x r o` — blank the rectangle / insert spaces to shift text
+  right.
+- Killed rectangles use a separate clipboard from the kill ring, so linear
+  `C-y` behaviour returns after leaving rectangle mode.
+- `C-g`, `C-SPC`, or another command that sets the mark turns rectangle mode
+  off; `C-x SPC` toggles it directly.
 
 ## Searching
 
@@ -95,12 +122,16 @@ scroll position. `C-x C-f` opens a file in the current pane. See
 
 - `M-x` — run a command by name.
 - `TAB` / `S-TAB` — select or cycle candidates.
-- `RET` — accept.
+- Candidate matching ignores case (`readme` matches `README.md`); accepting a
+  candidate inserts its actual spelling.
+- `RET` — accept. In `find-file`, an existing typed path wins; otherwise the
+  highlighted candidate is opened.
 - `C-g` — cancel.
 - `C-p` / `C-n` or `Up` / `Down` — select completion candidates when the menu is open; otherwise move through history.
 - `M-p` / `M-n` — move through history even while the menu is open.
 - `C-a` / `C-e`, `C-b` / `C-f`, `Home` / `End` — move within the input.
 - `C-k` — kill to the end of the input.
+- `C-y` — yank the newest kill-ring entry into the input.
 - `C-w` — delete the previous word.
 
 ## Editor completion

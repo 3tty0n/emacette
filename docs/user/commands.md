@@ -28,6 +28,19 @@ minibuffer completion, and [Spelling](spelling.md) for spell checking.
 - `beginning-of-buffer` — move to the start.
 - `end-of-buffer` — move to the end.
 
+## Rectangles
+
+See [Rectangles](rectangles.md) for selection and key bindings.
+
+- `rectangle-mark-mode` — start or stop rectangle selection.
+- `kill-rectangle` — kill the rectangle.
+- `copy-rectangle-as-kill` — copy the rectangle.
+- `delete-rectangle` — delete the rectangle without saving it.
+- `yank-rectangle` — insert the last killed rectangle at point.
+- `string-rectangle` — prompt for a string and insert it on every row.
+- `clear-rectangle` — blank the rectangle with spaces.
+- `open-rectangle` — insert spaces across the rectangle.
+
 ## Display and modes
 
 - `toggle-line-numbers` — show or hide the line-number gutter.

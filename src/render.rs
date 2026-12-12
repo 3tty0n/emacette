@@ -629,18 +629,7 @@ fn build_truncated_text_rows(
         let diagnostics = editor.diagnostic_ranges(row);
         let chars = &editor.buffer.lines[row];
 
-        let region = editor.buffer.region().and_then(|(start, end)| {
-            if row < start.row || row > end.row {
-                return None;
-            }
-            let from = if row == start.row { start.col } else { 0 };
-            let to = if row == end.row {
-                end.col
-            } else {
-                chars.len() + 1
-            };
-            Some((from, to))
-        });
+        let region = selection_range(editor, row, chars);
 
         let search = editor.search.as_ref().and_then(|search| {
             let current = search.current?;
@@ -738,18 +727,7 @@ fn build_wrapped_text_rows(
         let (end_idx, end_display) =
             wrap_end(chars, start_idx, start_display, body_width, tab_width);
 
-        let region = editor.buffer.region().and_then(|(start, end)| {
-            if row < start.row || row > end.row {
-                return None;
-            }
-            let from = if row == start.row { start.col } else { 0 };
-            let to = if row == end.row {
-                end.col
-            } else {
-                chars.len() + 1
-            };
-            Some((from, to))
-        });
+        let region = selection_range(editor, row, chars);
         let search = editor.search.as_ref().and_then(|search| {
             let current = search.current?;
             if current.row != row {
@@ -806,6 +784,29 @@ fn build_wrapped_text_rows(
         }
     }
     rows
+}
+
+/// Highlighted character range on `row`.  Rectangle selections are returned
+/// unclamped so `draw_line` can paint the empty part of short lines.
+fn selection_range(editor: &Editor, row: usize, chars: &[char]) -> Option<(usize, usize)> {
+    if let Some(rect) = editor.buffer.rectangle() {
+        if row < rect.top || row > rect.bottom {
+            return None;
+        }
+        return Some((rect.left, rect.right));
+    }
+    editor.buffer.region().and_then(|(start, end)| {
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let from = if row == start.row { start.col } else { 0 };
+        let to = if row == end.row {
+            end.col
+        } else {
+            chars.len() + 1
+        };
+        Some((from, to))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -990,6 +991,33 @@ fn draw_line(
         body_pos += w;
         col += w;
         idx += 1;
+    }
+
+    // Rectangle selections can extend past the end of a line.  Paint the
+    // virtual cells so the selection stays visible over empty/short lines.
+    if overlay.is_none() && search.is_none() {
+        if let Some((from, to)) = region {
+            if to > chars.len() && idx >= chars.len() {
+                let start = from.max(chars.len());
+                let blank = start
+                    .saturating_sub(chars.len())
+                    .min(body_width.saturating_sub(body_pos));
+                if blank > 0 {
+                    push_style(out, theme.text);
+                    out.push_str(&" ".repeat(blank));
+                    body_pos += blank;
+                }
+                let extra = (to - start).min(body_width.saturating_sub(body_pos));
+                if extra > 0 {
+                    let mut style = theme.text;
+                    if let Some(bg) = theme.region.bg {
+                        style = style.with_bg(bg);
+                    }
+                    push_style(out, style);
+                    out.push_str(&" ".repeat(extra));
+                }
+            }
+        }
     }
 
     if let Some(overlay) = overlay {
@@ -1203,6 +1231,9 @@ fn build_modeline(editor: &Editor) -> String {
     }
     if editor.settings.editor_completion {
         flags.push_str("Comp ");
+    }
+    if editor.buffer.rectangle_mode() {
+        flags.push_str("Rect ");
     }
     if editor.spell.enabled && editor.mode.is_prose() {
         flags.push_str("Spell ");
@@ -1599,6 +1630,7 @@ fn truncate_to_width(text: &str, width: usize) -> String {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::buffer::Point;
     use crate::config::Config;
     use crate::editor::Editor;
     use crate::key::{Key, KeyCode};
@@ -1966,6 +1998,25 @@ mod tests {
         ed.handle_key(Key::ctrl('f'));
         let frame = render(&mut ed, 40, 8);
         assert!(frame.output.contains("48;5;237"));
+    }
+
+    #[test]
+    fn rectangle_selection_is_rendered_across_rows() {
+        let mut ed = Editor::from_text("abcdef\nx", None, Config::default());
+        for _ in 0..3 {
+            ed.handle_key(Key::ctrl('f'));
+        }
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch(' '));
+        for _ in 0..2 {
+            ed.handle_key(Key::ctrl('f'));
+        }
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point, Point::new(1, 1));
+
+        let frame = render(&mut ed, 40, 8);
+        assert!(frame.output.matches("48;5;237").count() >= 2);
+        assert!(strip_ansi(&frame.output).contains("Rect"));
     }
 
     #[test]

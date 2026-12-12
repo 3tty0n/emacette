@@ -57,7 +57,7 @@ enters the alternate screen, installs the tmux key guard, and then runs:
 | --- | --- |
 | `main.rs` | CLI, terminal lifecycle, event loop, crossterm key conversion |
 | `editor.rs` | `Editor` state, key dispatch, tabs, prompts, `M-x` commands, LSP polling |
-| `buffer.rs` | Lines, point/mark, editing primitives, undo/redo, kill ring, file I/O, dired listings |
+| `buffer.rs` | Lines, point/mark and rectangles, editing primitives, undo/redo, kill ring, file I/O, dired listings |
 | `key.rs` | Terminal-independent `Key` / `KeyCode` and control-code normalization |
 | `minibuffer.rs` | Prompt state, input editing, history, completion cursor |
 | `completion.rs` | Editor completion candidates, selected entry, word helpers |
@@ -97,8 +97,8 @@ target tab's `WindowSet` and its active window's buffer. Buffers outlive tabs:
 `C-x C-f` changes the active window's buffer without touching the tab bar, and
 closing a tab leaves its buffers in the pool.
 
-The kill ring and command history live on `Editor`, not on a tab or buffer, so
-they are shared. Unsaved buffers are never discarded by switching tabs or
+The kill ring, rectangle clipboard, and command history live on `Editor`, not
+on a tab or buffer, so they are shared. Unsaved buffers are never discarded by switching tabs or
 opening a file in another pane; quitting warns about hidden modified buffers.
 
 ## Windows

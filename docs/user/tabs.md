@@ -8,6 +8,8 @@ appears at the top of the screen when two or more tabs are open.
 
 Opening a file with `C-x C-f` does **not** create a tab. It shows the file in
 the current window; the file becomes a buffer, and the tab bar is unchanged.
+Starting `emacette` with several file arguments opens each file in its own tab
+and shows the first one.
 
 ## Keys
 
@@ -51,14 +53,16 @@ the current window; the file becomes a buffer, and the tab bar is unchanged.
   by reopening the file; unnamed buffers stay in memory until the editor
   exits.
 - Closing the last tab quits the editor.
-- If hidden buffers have unsaved changes, quitting first asks for confirmation.
+- If hidden buffers have unsaved changes, quitting offers to save each named
+  buffer one by one, then asks before discarding anything that remains.
+  Unnamed hidden buffers cannot be saved and are discarded.
 
 ## State
 
 The kill ring is shared by all tabs and buffers. Each tab keeps its own window
 layout. Each window keeps its cursor and scroll position. Each buffer keeps its
-text, mark, undo/redo history, line ending, language mode, spelling state, LSP
-server and diagnostics, and modified marker.
+text, mark and rectangle mode, undo/redo history, line ending, language mode,
+spelling state, LSP server and diagnostics, and modified marker.
 
 ## Commands
 
@@ -70,8 +74,7 @@ server and diagnostics, and modified marker.
 ## Limitations
 
 - There is no buffer list. A hidden unnamed buffer (for example one replaced
-  by `C-x C-f`) cannot be selected again, though quitting still warns when it
-  has unsaved changes.
+  by `C-x C-f`) cannot be selected again and is discarded on quit.
 - New tabs all show an empty `*scratch*` buffer; there is no buffer naming or
   renaming command.
 

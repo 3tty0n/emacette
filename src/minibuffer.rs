@@ -9,6 +9,7 @@ pub enum PromptKind {
     GotoLine,
     Mx,
     SpellReplace { start: Point, end: Point },
+    RectangleString,
 }
 
 #[derive(Clone, Debug)]

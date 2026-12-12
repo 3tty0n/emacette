@@ -102,7 +102,9 @@ diagnostics_popup = false
 - `confirm_on_quit` (`confirm-on-quit`) — ask before quitting when the buffer
   text differs from the last loaded or saved text; default `true`. An empty
   new buffer, or a buffer returned to its saved text with undo, quits without
-  a prompt.
+  a prompt. With this on, modified hidden tabs are offered for saving one by
+  one. With it off, `C-x C-c` quits without asking at all; `C-c C-c` still
+  offers to save hidden tabs because it explicitly saves first.
 
 ## Themes
 

@@ -55,6 +55,14 @@ pub enum Cmd {
     ExchangePointAndMark,
     MarkWholeBuffer,
     DeactivateMark,
+    RectangleMarkMode,
+    KillRectangle,
+    CopyRectangle,
+    DeleteRectangle,
+    YankRectangle,
+    StringRectangle,
+    ClearRectangle,
+    OpenRectangle,
     Revert,
     DeleteTrailingWs,
     Help,
@@ -113,6 +121,14 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("exchange-point-and-mark", Cmd::ExchangePointAndMark),
     ("mark-whole-buffer", Cmd::MarkWholeBuffer),
     ("deactivate-mark", Cmd::DeactivateMark),
+    ("rectangle-mark-mode", Cmd::RectangleMarkMode),
+    ("kill-rectangle", Cmd::KillRectangle),
+    ("copy-rectangle-as-kill", Cmd::CopyRectangle),
+    ("delete-rectangle", Cmd::DeleteRectangle),
+    ("yank-rectangle", Cmd::YankRectangle),
+    ("string-rectangle", Cmd::StringRectangle),
+    ("clear-rectangle", Cmd::ClearRectangle),
+    ("open-rectangle", Cmd::OpenRectangle),
     ("revert-buffer", Cmd::Revert),
     ("delete-trailing-whitespace", Cmd::DeleteTrailingWs),
     ("help", Cmd::Help),
@@ -128,11 +144,37 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("end-of-buffer", Cmd::End),
 ];
 
+impl Cmd {
+    /// Commands that modify the buffer text.  Dired listings are read-only,
+    /// so these are refused there.
+    fn edits_text(self) -> bool {
+        matches!(
+            self,
+            Cmd::Undo
+                | Cmd::Redo
+                | Cmd::KillRegion
+                | Cmd::DeleteRegion
+                | Cmd::KillRectangle
+                | Cmd::DeleteRectangle
+                | Cmd::YankRectangle
+                | Cmd::StringRectangle
+                | Cmd::ClearRectangle
+                | Cmd::OpenRectangle
+                | Cmd::DeleteTrailingWs
+                | Cmd::CommentDwm
+                | Cmd::CompleteSymbol
+                | Cmd::SpellWord
+                | Cmd::SpellCheckBuffer
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prefix {
     Cx,
     Cc,
     CxT,
+    CxR,
     MetaG,
 }
 
@@ -140,9 +182,12 @@ enum Prefix {
 enum ConfirmKind {
     QuitSave,
     QuitSaveUnnamed,
+    QuitSaveHidden,
     QuitUnsavedBuffers,
     AbortCommit,
     EmptyCommit,
+    Revert,
+    DiredDelete,
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +245,9 @@ pub struct Editor {
     pub minibuffer: Option<Minibuffer>,
     pub search: Option<SearchState>,
     pub kill_ring: KillRing,
+    /// Last killed rectangle, as padded lines.  Shared across tabs like the
+    /// kill ring, and separate from it so `C-y` can stay linear.
+    rectangle_kill: Vec<String>,
     pub editor_completion: Option<EditorCompletion>,
     pub spell: SpellState,
     word_cache: Option<(u64, Vec<String>)>,
@@ -220,6 +268,11 @@ pub struct Editor {
     pub should_quit: bool,
     pub exit_code: i32,
     pub history: Vec<String>,
+    /// Hidden buffers still waiting for a save question on quit.
+    quit_save_queue: Vec<usize>,
+    /// Whether finishing the queued saves should quit, rather than continue
+    /// with the active buffer's quit prompt.
+    quit_after_hidden_saves: bool,
     /// Set to request a full repaint on the next frame (e.g. C-l).
     pub needs_redraw: bool,
 }
@@ -228,21 +281,44 @@ impl Editor {
     pub fn open(path: Option<PathBuf>, config: Config) -> io::Result<Self> {
         match path {
             Some(path) => {
-                if path.is_dir() {
-                    let buffer = Buffer::dired(&path)?;
-                    return Ok(Self::from_buffer(buffer, config));
-                }
-                if path.exists() {
-                    let buffer = Buffer::open(&path)?;
-                    Ok(Self::from_buffer(buffer, config))
-                } else {
-                    let buffer = Buffer::from_text("", Some(path.clone()));
-                    let mut editor = Self::from_buffer(buffer, config);
+                let (buffer, new_file) = Self::buffer_for_path(&path)?;
+                let mut editor = Self::from_buffer(buffer, config);
+                if new_file {
                     editor.message = format!("(New file) {}", path.display());
-                    Ok(editor)
                 }
+                Ok(editor)
             }
             None => Ok(Self::from_buffer(Buffer::new(), config)),
+        }
+    }
+
+    /// Open every file, giving each one its own tab, and show the first.
+    pub fn open_files(files: Vec<PathBuf>, config: Config) -> io::Result<Self> {
+        let mut files = files.into_iter();
+        let Some(first) = files.next() else {
+            return Self::open(None, config);
+        };
+        let mut editor = Self::open(Some(first), config)?;
+        for path in files {
+            match Self::buffer_for_path(&path) {
+                Ok((buffer, new_file)) => {
+                    editor.new_tab();
+                    editor.open_in_tab(buffer, new_file);
+                }
+                Err(e) => editor.message = format!("Cannot open {}: {e}", path.display()),
+            }
+        }
+        editor.switch_to_tab(0);
+        Ok(editor)
+    }
+
+    fn buffer_for_path(path: &Path) -> io::Result<(Buffer, bool)> {
+        if path.is_dir() {
+            Ok((Buffer::dired(path)?, false))
+        } else if path.exists() {
+            Ok((Buffer::open(path)?, false))
+        } else {
+            Ok((Buffer::from_text("", Some(path.to_path_buf())), true))
         }
     }
 
@@ -284,6 +360,7 @@ impl Editor {
             minibuffer: None,
             search: None,
             kill_ring: KillRing::default(),
+            rectangle_kill: Vec::new(),
             editor_completion: None,
             spell,
             word_cache: None,
@@ -312,6 +389,8 @@ impl Editor {
             should_quit: false,
             exit_code: 0,
             history: Vec::new(),
+            quit_save_queue: Vec::new(),
+            quit_after_hidden_saves: false,
             needs_redraw: false,
         };
         if spell_missing {
@@ -834,6 +913,12 @@ impl Editor {
     // ---------------------------------------------------------- key input
 
     pub fn handle_key(&mut self, key: Key) {
+        self.kill_ring.begin_command();
+        self.handle_key_inner(key);
+        self.kill_ring.end_command();
+    }
+
+    fn handle_key_inner(&mut self, key: Key) {
         if self.overlay.is_some() {
             self.handle_overlay(key);
             return;
@@ -880,11 +965,13 @@ impl Editor {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        self.kill_ring.begin_command();
+        self.handle_paste_inner(text);
+        self.kill_ring.end_command();
+    }
+
+    fn handle_paste_inner(&mut self, text: &str) {
         if self.overlay.is_some() || self.confirm.is_some() {
-            return;
-        }
-        if self.buffer.dired_dir.is_some() {
-            self.message = "Text is read-only".into();
             return;
         }
         if let Some(mb) = self.minibuffer.as_mut() {
@@ -898,6 +985,10 @@ impl Editor {
                 search.query.extend(filtered.chars());
             }
             self.update_search();
+            return;
+        }
+        if self.buffer.dired_dir.is_some() {
+            self.message = "Text is read-only".into();
             return;
         }
         self.editor_completion = None;
@@ -1701,9 +1792,15 @@ impl Editor {
                     }
                 }
                 KeyCode::Char('u') if key.ctrl => self.undo(),
+                KeyCode::Char('r') if key.ctrl => self.redo(),
                 KeyCode::Char('h') if key.ctrl => {
                     self.buffer.mark_whole_buffer();
                     self.message = "Mark set".into();
+                }
+                KeyCode::Char(' ') if !key.ctrl && !key.alt => self.toggle_rectangle_mark(),
+                KeyCode::Char('r') if !key.ctrl && !key.alt => {
+                    self.prefix = Some(Prefix::CxR);
+                    self.message = "C-x r-".into();
                 }
                 KeyCode::Char('t') if !key.ctrl && !key.alt => {
                     self.prefix = Some(Prefix::CxT);
@@ -1736,6 +1833,17 @@ impl Editor {
                 KeyCode::Char('f') if !key.ctrl && !key.alt => self.prompt_find_file(),
                 _ => self.message = format!("C-x t {} is unbound", key.display()),
             },
+            Prefix::CxR => match key.code {
+                KeyCode::Char('k') if !key.ctrl && !key.alt => self.kill_rectangle(),
+                KeyCode::Char('w') if !key.ctrl && key.alt => self.copy_rectangle(),
+                KeyCode::Char('w') if !key.ctrl && !key.alt => self.copy_rectangle(),
+                KeyCode::Char('d') if !key.ctrl && !key.alt => self.delete_rectangle(),
+                KeyCode::Char('y') if !key.ctrl && !key.alt => self.yank_rectangle(),
+                KeyCode::Char('t') if !key.ctrl && !key.alt => self.prompt_string_rectangle(),
+                KeyCode::Char('c') if !key.ctrl && !key.alt => self.clear_rectangle(),
+                KeyCode::Char('o') if !key.ctrl && !key.alt => self.open_rectangle(),
+                _ => self.message = format!("C-x r {} is unbound", key.display()),
+            },
             Prefix::MetaG => match key.code {
                 KeyCode::Char('g') if !key.ctrl && !key.alt => self.prompt_goto_line(),
                 KeyCode::Char('n') if !key.ctrl && !key.alt => self.next_diagnostic(true),
@@ -1748,6 +1856,9 @@ impl Editor {
     // ------------------------------------------------------------ commands
 
     fn undo(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
         if self.buffer.undo() {
             self.message = "Undo".into();
         } else {
@@ -1755,7 +1866,31 @@ impl Editor {
         }
     }
 
+    fn redo(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        if self.buffer.redo() {
+            self.message = "Redo".into();
+        } else {
+            self.message = "Nothing to redo".into();
+        }
+    }
+
+    /// Dired listings cannot be edited; report that and return true.
+    fn refuse_in_dired(&mut self) -> bool {
+        if self.buffer.dired_dir.is_some() {
+            self.message = "Text is read-only".into();
+            return true;
+        }
+        false
+    }
+
     fn yank(&mut self) {
+        if self.buffer.rectangle_mode() {
+            self.yank_rectangle();
+            return;
+        }
         if self.buffer.yank(&mut self.kill_ring) {
             self.message = "Yanked".into();
         } else {
@@ -1764,6 +1899,13 @@ impl Editor {
     }
 
     fn delete_active_region(&mut self) -> bool {
+        if self.buffer.rectangle_mode() {
+            if self.buffer.rectangle().is_some() {
+                self.delete_rectangle();
+                return true;
+            }
+            return false;
+        }
         if self.buffer.region().is_none() {
             return false;
         }
@@ -1773,6 +1915,13 @@ impl Editor {
     }
 
     fn kill_region(&mut self) {
+        if self.buffer.rectangle_mode() {
+            self.kill_rectangle();
+            return;
+        }
+        if self.refuse_in_dired() {
+            return;
+        }
         if self.buffer.kill_region(&mut self.kill_ring).is_empty() {
             self.message = "No active region".into();
         } else {
@@ -1781,6 +1930,10 @@ impl Editor {
     }
 
     fn copy_region(&mut self) {
+        if self.buffer.rectangle_mode() {
+            self.copy_rectangle();
+            return;
+        }
         if self.buffer.copy_region(&mut self.kill_ring).is_empty() {
             self.message = "No active region".into();
         } else {
@@ -1788,7 +1941,155 @@ impl Editor {
         }
     }
 
+    // --------------------------------------------------------- rectangles
+
+    fn toggle_rectangle_mark(&mut self) {
+        let enabled = self.buffer.toggle_rectangle_mark();
+        self.message = if enabled {
+            "Rectangle mark set".into()
+        } else {
+            "Rectangle mark off".into()
+        };
+    }
+
+    fn kill_rectangle(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let Some((rect, lines)) = self.buffer.extract_rectangle() else {
+            self.message = "No rectangle selected".into();
+            return;
+        };
+        if rect.width() == 0 {
+            self.message = "Empty rectangle".into();
+            return;
+        }
+        self.buffer.delete_rectangle_selection();
+        self.rectangle_kill = lines;
+        self.message = format!("Killed rectangle {}x{}", rect.width(), rect.height());
+    }
+
+    fn copy_rectangle(&mut self) {
+        let Some((rect, lines)) = self.buffer.extract_rectangle() else {
+            self.message = "No rectangle selected".into();
+            return;
+        };
+        if rect.width() == 0 {
+            self.message = "Empty rectangle".into();
+            return;
+        }
+        self.rectangle_kill = lines;
+        self.message = format!("Copied rectangle {}x{}", rect.width(), rect.height());
+    }
+
+    fn delete_rectangle(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let Some((rect, _)) = self.buffer.extract_rectangle() else {
+            self.message = "No rectangle selected".into();
+            return;
+        };
+        if rect.width() == 0 {
+            self.message = "Empty rectangle".into();
+            return;
+        }
+        self.buffer.delete_rectangle_selection();
+        self.message = format!("Deleted rectangle {}x{}", rect.width(), rect.height());
+    }
+
+    fn yank_rectangle(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        if self.rectangle_kill.is_empty() {
+            self.message = "No rectangle to yank".into();
+            return;
+        }
+        let lines = self.rectangle_kill.clone();
+        if self.buffer.insert_rectangle_at(self.buffer.point, &lines) {
+            self.message = "Yanked rectangle".into();
+        } else {
+            self.message = "Empty rectangle".into();
+        }
+    }
+
+    fn prompt_string_rectangle(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let Some((rect, _)) = self.buffer.extract_rectangle() else {
+            self.message = "No rectangle selected".into();
+            return;
+        };
+        if rect.width() == 0 {
+            self.message = "Empty rectangle".into();
+            return;
+        }
+        self.minibuffer = Some(Minibuffer::new(
+            "String rectangle: ",
+            PromptKind::RectangleString,
+            "",
+        ));
+    }
+
+    fn insert_string_rectangle(&mut self, text: &str) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let Some(rect) = self.buffer.rectangle_bounds() else {
+            self.message = "No rectangle selected".into();
+            return;
+        };
+        if rect.width() == 0 || text.is_empty() {
+            self.message = "Empty rectangle".into();
+            return;
+        }
+        let lines: Vec<String> = std::iter::repeat(text.to_string())
+            .take(rect.height())
+            .collect();
+        self.buffer
+            .insert_rectangle_at(Point::new(rect.top, rect.left), &lines);
+        self.buffer.deactivate_mark();
+        self.message = format!("Inserted string in {} rows", rect.height());
+    }
+
+    fn clear_rectangle(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let Some((rect, _)) = self.buffer.extract_rectangle() else {
+            self.message = "No rectangle selected".into();
+            return;
+        };
+        if rect.width() == 0 {
+            self.message = "Empty rectangle".into();
+            return;
+        }
+        self.buffer.clear_rectangle_selection();
+        self.message = format!("Cleared rectangle {}x{}", rect.width(), rect.height());
+    }
+
+    fn open_rectangle(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let Some((rect, _)) = self.buffer.extract_rectangle() else {
+            self.message = "No rectangle selected".into();
+            return;
+        };
+        if rect.width() == 0 {
+            self.message = "Empty rectangle".into();
+            return;
+        }
+        self.buffer.open_rectangle_selection();
+        self.message = format!("Opened rectangle {}x{}", rect.width(), rect.height());
+    }
+
     fn comment_dwim(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
         let prefix = self.settings.comment_start.clone();
         if prefix.is_empty() {
             self.message = "No line-comment syntax for this mode".into();
@@ -1988,6 +2289,7 @@ impl Editor {
             }
             KeyCode::Char('m') if !key.ctrl && !key.alt => {
                 self.dired_mark('*', "Marked");
+                self.buffer.move_vertical(1);
                 true
             }
             KeyCode::Char('u') if !key.ctrl && !key.alt => {
@@ -2000,6 +2302,7 @@ impl Editor {
             }
             KeyCode::Char('d') if !key.ctrl && !key.alt => {
                 self.dired_mark('D', "Flagged for deletion");
+                self.buffer.move_vertical(1);
                 true
             }
             KeyCode::Char('x') if !key.ctrl && !key.alt => {
@@ -2056,7 +2359,7 @@ impl Editor {
 
     fn save_and_quit(&mut self) {
         if self.buffer.dired_dir.is_some() {
-            self.finish_quit(0);
+            self.request_hidden_saves(true);
             return;
         }
         if self.buffer.path.is_none() {
@@ -2075,7 +2378,7 @@ impl Editor {
                         question: "Empty commit message; finish anyway? (y/n)".into(),
                     });
                 } else {
-                    self.finish_quit(0);
+                    self.request_hidden_saves(true);
                 }
             }
             Err(e) => self.message = format!("Save failed: {e}"),
@@ -2093,8 +2396,13 @@ impl Editor {
         }
     }
 
-    fn hidden_unsaved_buffers(&self) -> usize {
-        self.buffers
+    /// Queue the hidden buffers that have unsaved work and ask about the
+    /// first one.  `quit_after` finishes the quit once all are handled;
+    /// otherwise the active buffer's own quit prompt follows.
+    fn request_hidden_saves(&mut self, quit_after: bool) {
+        self.quit_after_hidden_saves = quit_after;
+        self.quit_save_queue = self
+            .buffers
             .iter()
             .enumerate()
             .filter(|(index, slot)| {
@@ -2104,7 +2412,68 @@ impl Editor {
                         .as_ref()
                         .is_some_and(Buffer::has_unsaved_changes)
             })
-            .count()
+            .map(|(index, _)| index)
+            .collect();
+        self.prompt_next_hidden_save();
+    }
+
+    fn prompt_next_hidden_save(&mut self) {
+        while let Some(index) = self.quit_save_queue.first().copied() {
+            let Some(buffer) = self
+                .buffers
+                .get(index)
+                .and_then(|slot| slot.buffer.as_ref())
+            else {
+                self.quit_save_queue.remove(0);
+                continue;
+            };
+            // An unnamed hidden buffer has nowhere to go, so it is discarded.
+            if !buffer.has_unsaved_changes() || buffer.path.is_none() {
+                self.quit_save_queue.remove(0);
+                continue;
+            }
+            let name = buffer.display_name();
+            self.confirm = Some(Confirm {
+                kind: ConfirmKind::QuitSaveHidden,
+                question: format!("Save changes to {name}? (y/n)"),
+            });
+            return;
+        }
+        let skipped = self.buffers.iter().enumerate().any(|(index, slot)| {
+            index != self.active_buffer
+                && slot
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|buffer| buffer.path.is_some() && buffer.has_unsaved_changes())
+        });
+        if skipped {
+            self.confirm = Some(Confirm {
+                kind: ConfirmKind::QuitUnsavedBuffers,
+                question: "Modified buffers remain. Quit anyway? (y/n)".into(),
+            });
+        } else if self.quit_after_hidden_saves {
+            self.finish_quit(0);
+        } else {
+            self.quit_active_buffer();
+        }
+    }
+
+    /// Save the hidden buffer that is currently being asked about.
+    fn save_queued_hidden(&mut self, index: usize) {
+        let result = self
+            .buffers
+            .get_mut(index)
+            .and_then(|slot| slot.buffer.as_mut())
+            .map(Buffer::save);
+        match result {
+            Some(Ok(path)) => self.message = format!("Wrote {}", path.display()),
+            Some(Err(e)) => {
+                self.message = format!("Save failed: {e}");
+                // The buffer stays modified, so the final prompt still warns.
+            }
+            None => {}
+        }
+        self.quit_save_queue.retain(|queued| *queued != index);
     }
 
     fn quit_request(&mut self) {
@@ -2112,18 +2481,21 @@ impl Editor {
             self.finish_quit(0);
             return;
         }
-        let hidden = self.hidden_unsaved_buffers();
-        if hidden > 0 {
-            self.confirm = Some(Confirm {
-                kind: ConfirmKind::QuitUnsavedBuffers,
-                question: format!(
-                    "{hidden} other {} {} unsaved changes. Quit anyway? (y/n)",
-                    if hidden == 1 { "buffer" } else { "buffers" },
-                    if hidden == 1 { "has" } else { "have" },
-                ),
-            });
+        let hidden = self.buffers.iter().enumerate().any(|(index, slot)| {
+            index != self.active_buffer
+                && slot
+                    .buffer
+                    .as_ref()
+                    .is_some_and(Buffer::has_unsaved_changes)
+        });
+        if hidden {
+            self.request_hidden_saves(false);
             return;
         }
+        self.quit_active_buffer();
+    }
+
+    fn quit_active_buffer(&mut self) {
         if !self.buffer.has_unsaved_changes() {
             self.finish_quit(0);
             return;
@@ -2178,6 +2550,21 @@ impl Editor {
                     self.message = "Quit canceled".into();
                 }
             }
+            ConfirmKind::QuitSaveHidden => {
+                if cancel {
+                    self.quit_save_queue.clear();
+                    self.message = "Quit canceled".into();
+                    return;
+                }
+                if let Some(index) = self.quit_save_queue.first().copied() {
+                    if yes {
+                        self.save_queued_hidden(index);
+                    } else {
+                        self.quit_save_queue.retain(|queued| *queued != index);
+                    }
+                }
+                self.prompt_next_hidden_save();
+            }
             ConfirmKind::AbortCommit => {
                 if yes {
                     self.finish_quit(1);
@@ -2187,9 +2574,23 @@ impl Editor {
             }
             ConfirmKind::EmptyCommit => {
                 if yes {
-                    self.finish_quit(0);
+                    self.request_hidden_saves(true);
                 } else {
                     self.message = "Commit canceled".into();
+                }
+            }
+            ConfirmKind::Revert => {
+                if yes {
+                    self.revert_buffer_now();
+                } else {
+                    self.message = "Revert canceled".into();
+                }
+            }
+            ConfirmKind::DiredDelete => {
+                if yes {
+                    self.dired_delete_flagged();
+                } else {
+                    self.message = "Delete canceled".into();
                 }
             }
         }
@@ -2379,7 +2780,7 @@ impl Editor {
             || (completion_active
                 && (matches!(key.code, KeyCode::Up | KeyCode::Down)
                     || (key.ctrl && matches!(key.code, KeyCode::Char('n' | 'p')))));
-        if !completion_key {
+        if !completion_key && key.code != KeyCode::Enter {
             if let Some(mb) = self.minibuffer.as_mut() {
                 mb.reset_completion();
             }
@@ -2407,12 +2808,19 @@ impl Editor {
                         edited = true;
                     }
                     'k' => {
-                        mb.kill_to_end();
+                        let killed = mb.kill_to_end();
+                        self.kill_ring.push_kill(&killed, false);
                         edited = true;
                     }
                     'w' => {
                         mb.delete_word_backward();
                         edited = true;
+                    }
+                    'y' => {
+                        if let Some(text) = self.kill_ring.current().map(str::to_string) {
+                            mb.insert_str(&text);
+                            edited = true;
+                        }
                     }
                     'g' => cancel = true,
                     'p' => {
@@ -2526,6 +2934,9 @@ impl Editor {
     }
 
     fn prompt_write_file(&mut self, then_quit: bool) {
+        if self.refuse_in_dired() {
+            return;
+        }
         let initial = match &self.buffer.path {
             Some(path) => path.to_string_lossy().into_owned(),
             None => {
@@ -2569,6 +2980,10 @@ impl Editor {
         };
         let text = mb.text();
         let trimmed = text.trim().to_string();
+        let highlighted = mb.completion.as_ref().and_then(|completion| {
+            let index = completion.index.unwrap_or(0);
+            completion.candidates.get(index).cloned()
+        });
         // In file prompts, RET on an existing directory: find-file opens a
         // dired listing (like Emacs); write-file stays in the prompt so the
         // file name can be completed inside that directory.
@@ -2614,6 +3029,16 @@ impl Editor {
                 }
                 self.push_history(&trimmed);
                 let path = self.resolve_path(&trimmed);
+                // The candidate menu visually selects its first row.  Let RET
+                // open that row when the typed text is not an existing path,
+                // so `readme` opens `README.md` without a prior TAB.
+                let path = if path.exists() {
+                    path
+                } else if let Some(candidate) = highlighted {
+                    self.resolve_path(&candidate)
+                } else {
+                    path
+                };
                 self.open_file(path);
             }
             PromptKind::WriteFile { then_quit } => {
@@ -2627,7 +3052,7 @@ impl Editor {
                         self.refresh_mode();
                         self.message = format!("Wrote {}", path.display());
                         if then_quit {
-                            self.finish_quit(0);
+                            self.request_hidden_saves(true);
                         }
                     }
                     Err(e) => self.message = format!("Write failed: {e}"),
@@ -2639,6 +3064,9 @@ impl Editor {
                 }
                 self.buffer.replace_range(start, end, &trimmed);
                 self.message = format!("Replaced with {trimmed}");
+            }
+            PromptKind::RectangleString => {
+                self.insert_string_rectangle(&text);
             }
         }
     }
@@ -2657,7 +3085,9 @@ impl Editor {
         match kind {
             PromptKind::Mx => self.complete_command(true),
             PromptKind::FindFile | PromptKind::WriteFile { .. } => self.complete_path(true),
-            PromptKind::GotoLine | PromptKind::SpellReplace { .. } => {}
+            PromptKind::GotoLine
+            | PromptKind::SpellReplace { .. }
+            | PromptKind::RectangleString => {}
         }
     }
 
@@ -2670,7 +3100,9 @@ impl Editor {
         match kind {
             PromptKind::Mx => self.complete_command(false),
             PromptKind::FindFile | PromptKind::WriteFile { .. } => self.complete_path(false),
-            PromptKind::GotoLine | PromptKind::SpellReplace { .. } => {}
+            PromptKind::GotoLine
+            | PromptKind::SpellReplace { .. }
+            | PromptKind::RectangleString => {}
         }
     }
 
@@ -2814,10 +3246,11 @@ impl Editor {
             return;
         };
         let text = mb.text();
+        let needle = text.to_lowercase();
         let candidates: Vec<String> = COMMANDS
             .iter()
             .map(|(name, _)| (*name).to_string())
-            .filter(|name| name.starts_with(&text))
+            .filter(|name| name.to_lowercase().starts_with(&needle))
             .collect();
         self.offer_completions(candidates, "commands", advance);
     }
@@ -2853,9 +3286,10 @@ impl Editor {
             }
             return;
         };
+        let name_needle = name_part.to_lowercase();
         for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(name_part) {
+            if !name.to_lowercase().starts_with(&name_needle) {
                 continue;
             }
             if name.starts_with('.') && !name_part.starts_with('.') {
@@ -2936,18 +3370,34 @@ impl Editor {
         }
     }
 
-    /// Re-read the directory listing.
+    /// Re-read the directory listing, keeping point on the same entry when
+    /// it still exists.
     fn dired_refresh(&mut self) {
         let Some(dir) = self.buffer.dired_dir.clone() else {
             return;
         };
+        let current = self
+            .buffer
+            .dired_row(self.buffer.point.row)
+            .map(|entry| entry.name.clone());
+        let previous_row = self.buffer.point.row;
         match Buffer::dired(&dir) {
             Ok(buffer) => {
                 self.set_buffer(buffer);
-                if !self.buffer.dired_entries.is_empty() {
-                    self.buffer.point = Point::new(1, 0);
-                    self.view.point = self.buffer.point;
+                let last = self.buffer.line_count().saturating_sub(1);
+                let row = match current {
+                    Some(name) => self
+                        .buffer
+                        .dired_entries
+                        .iter()
+                        .position(|entry| entry.name == name)
+                        .map(|index| index + 1)
+                        .unwrap_or(1),
+                    None => previous_row,
                 }
+                .min(last);
+                self.buffer.point = Point::new(row, 0);
+                self.view.point = self.buffer.point;
                 self.message = format!("Refreshed {}", dir.display());
             }
             Err(e) => self.message = format!("Cannot read {}: {e}", dir.display()),
@@ -3008,9 +3458,33 @@ impl Editor {
         self.message = "Unmarked all".into();
     }
 
-    /// Delete the entries flagged with `d` (`x` in dired).  Directories are
-    /// removed only when empty.
+    /// Delete the entries flagged with `d` (`x` in dired).  Asks first; the
+    /// actual deletion happens in `dired_delete_flagged`.
     fn dired_execute(&mut self) {
+        let flagged = self
+            .buffer
+            .lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(row, line)| {
+                line.first() == Some(&'D') && row - 1 < self.buffer.dired_entries.len()
+            })
+            .count();
+        if flagged == 0 {
+            self.message = "(No deletions requested)".into();
+            return;
+        }
+        self.confirm = Some(Confirm {
+            kind: ConfirmKind::DiredDelete,
+            question: format!(
+                "Delete {flagged} flagged {}? (y/n)",
+                if flagged == 1 { "item" } else { "items" },
+            ),
+        });
+    }
+
+    fn dired_delete_flagged(&mut self) {
         let Some(dir) = self.buffer.dired_dir.clone() else {
             return;
         };
@@ -3078,6 +3552,9 @@ impl Editor {
     }
 
     fn run_command(&mut self, command: Cmd) {
+        if command.edits_text() && self.refuse_in_dired() {
+            return;
+        }
         match command {
             Cmd::FindFile => self.prompt_find_file(),
             Cmd::Dired => {
@@ -3094,13 +3571,7 @@ impl Editor {
             Cmd::WriteFile => self.prompt_write_file(false),
             Cmd::Quit => self.quit_request(),
             Cmd::Undo => self.undo(),
-            Cmd::Redo => {
-                if self.buffer.redo() {
-                    self.message = "Redo".into();
-                } else {
-                    self.message = "Nothing to redo".into();
-                }
-            }
+            Cmd::Redo => self.redo(),
             Cmd::GotoLine => self.prompt_goto_line(),
             Cmd::ToggleLineNumbers => {
                 self.settings.line_numbers = !self.settings.line_numbers;
@@ -3208,6 +3679,14 @@ impl Editor {
                 self.buffer.deactivate_mark();
                 self.message = "Mark deactivated".into();
             }
+            Cmd::RectangleMarkMode => self.toggle_rectangle_mark(),
+            Cmd::KillRectangle => self.kill_rectangle(),
+            Cmd::CopyRectangle => self.copy_rectangle(),
+            Cmd::DeleteRectangle => self.delete_rectangle(),
+            Cmd::YankRectangle => self.yank_rectangle(),
+            Cmd::StringRectangle => self.prompt_string_rectangle(),
+            Cmd::ClearRectangle => self.clear_rectangle(),
+            Cmd::OpenRectangle => self.open_rectangle(),
             Cmd::Revert => self.revert_buffer(),
             Cmd::DeleteTrailingWs => {
                 self.buffer.begin_command();
@@ -3249,10 +3728,24 @@ impl Editor {
     }
 
     fn revert_buffer(&mut self) {
-        if self.buffer.has_unsaved_changes() {
-            self.message = "Buffer modified: not reverting".into();
+        if self.buffer.dired_dir.is_some() {
+            self.dired_refresh();
             return;
         }
+        if self.buffer.has_unsaved_changes() {
+            self.confirm = Some(Confirm {
+                kind: ConfirmKind::Revert,
+                question: format!(
+                    "Discard changes to {} and revert? (y/n)",
+                    self.buffer.display_name()
+                ),
+            });
+            return;
+        }
+        self.revert_buffer_now();
+    }
+
+    fn revert_buffer_now(&mut self) {
         let Some(path) = self.buffer.path.clone() else {
             self.message = "Buffer has no file".into();
             return;
@@ -3436,6 +3929,11 @@ mod tests {
         Editor::from_text(text, Some(dir.join("buffer.txt")), Config::default())
     }
 
+    fn rectangle_mark(ed: &mut Editor) {
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch(' '));
+    }
+
     #[test]
     fn completion_preview_shows_path_basenames() {
         let candidates = vec![
@@ -3471,6 +3969,92 @@ mod tests {
         let candidates = &mb.completion.as_ref().unwrap().candidates;
         assert_eq!(candidates.len(), 2);
         assert!(candidates.iter().all(|name| name.starts_with("save-bu")));
+    }
+
+    #[test]
+    fn m_x_filters_candidates_case_insensitively() {
+        let mut ed = editor("");
+        ed.start_mx();
+        ed.minibuffer.as_mut().unwrap().set_text("SAVE-BU");
+        ed.prime_completion();
+        let candidates = &ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates;
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates
+            .iter()
+            .all(|name| name.to_lowercase().starts_with("save-bu")));
+    }
+
+    #[test]
+    fn path_completion_ignores_case_and_inserts_the_real_name() {
+        let dir = temp_dir();
+        fs::write(dir.join("README.md"), "# readme").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.prompt_find_file();
+        ed.minibuffer.as_mut().unwrap().set_text("readme");
+        ed.complete(true);
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("README.md"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn path_completion_keeps_all_case_variants() {
+        let dir = temp_dir();
+        fs::write(dir.join("README.md"), "a").unwrap();
+        fs::write(dir.join("readme.txt"), "b").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.prompt_find_file();
+        ed.minibuffer.as_mut().unwrap().set_text("ReadMe");
+        ed.prime_completion();
+        let candidates = &ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates;
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().any(|name| name == "README.md"));
+        assert!(candidates.iter().any(|name| name == "readme.txt"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_file_ret_opens_the_highlighted_candidate() {
+        let dir = temp_dir();
+        fs::write(dir.join("README.md"), "# readme").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.prompt_find_file();
+        ed.minibuffer.as_mut().unwrap().set_text("read");
+        ed.prime_completion();
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("read"));
+
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.buffer.display_name(), "README.md");
+        assert_eq!(ed.buffer_text(), "# readme");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_file_ret_prefers_the_typed_name() {
+        let dir = temp_dir();
+        fs::write(dir.join("notes.txt"), "old").unwrap();
+        let mut ed = editor_in(&dir, "body");
+        ed.prompt_write_file(false);
+        ed.minibuffer.as_mut().unwrap().set_text("notes");
+        ed.prime_completion();
+        ed.handle_key(Key::code(KeyCode::Enter));
+
+        assert_eq!(fs::read_to_string(dir.join("notes")).unwrap(), "body");
+        assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "old");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -3834,6 +4418,10 @@ mod tests {
         assert_eq!(flagged.iter().filter(|f| **f).count(), 2);
 
         ed.handle_key(Key::ch('x'));
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Delete 2 flagged items")));
+        ed.handle_key(Key::ch('y'));
         assert!(!canonical.join("a.txt").exists());
         assert!(!canonical.join("empty-sub").exists());
         assert!(canonical.join("b.txt").exists());
@@ -3845,10 +4433,12 @@ mod tests {
             .iter()
             .all(|line| line.first() != Some(&'D')));
 
-        // `m` / `u` toggle marks without deleting anything.
+        // `m` / `u` toggle marks without deleting anything; `m` moves down.
         ed.buffer.point = Point::new(1, 0);
         ed.handle_key(Key::ch('m'));
         assert_eq!(ed.buffer.lines[1].first(), Some(&'*'));
+        assert_eq!(ed.buffer.point.row, 2);
+        ed.buffer.point = Point::new(1, 0);
         ed.handle_key(Key::ch('u'));
         assert_eq!(ed.buffer.lines[1].first(), Some(&' '));
 
@@ -3899,6 +4489,224 @@ mod tests {
         assert_eq!(ed.tab_count(), 2);
         ed.handle_key(Key::ch('q'));
         assert_eq!(ed.tab_count(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_delete_keeps_point_on_an_unflagged_entry() {
+        let dir = temp_dir();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+        let row_of = |ed: &Editor, name: &str| {
+            ed.buffer
+                .lines
+                .iter()
+                .position(|line| line.iter().collect::<String>().contains(name))
+                .unwrap()
+        };
+        ed.buffer.point = Point::new(row_of(&ed, "a.txt"), 0);
+        ed.handle_key(Key::ch('d'));
+        ed.buffer.point = Point::new(row_of(&ed, "b.txt"), 0);
+        ed.handle_key(Key::ch('x'));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(
+            ed.buffer
+                .dired_row(ed.buffer.point.row)
+                .map(|entry| entry.name.as_str()),
+            Some("b.txt")
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reverting_a_modified_buffer_asks_first() {
+        let dir = temp_dir();
+        let path = dir.join("note.txt");
+        fs::write(&path, "saved\n").unwrap();
+        let mut ed = Editor::open(Some(path.clone()), Config::default()).unwrap();
+        ed.handle_key(Key::ch('x'));
+
+        ed.start_mx();
+        ed.minibuffer.as_mut().unwrap().set_text("revert-buffer");
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Discard changes")));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "saved\n");
+        assert!(ed.message.contains("Reverted"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_refuses_editing_commands_from_keys_and_m_x() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+        let before = ed.buffer_text();
+
+        ed.start_mx();
+        ed.minibuffer.as_mut().unwrap().set_text("kill-region");
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.buffer_text(), before);
+        assert_eq!(ed.message, "Text is read-only");
+
+        // M-x write-file must not open the prompt.
+        ed.start_mx();
+        ed.minibuffer.as_mut().unwrap().set_text("write-file");
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert!(ed.minibuffer.is_none());
+        assert_eq!(ed.message, "Text is read-only");
+
+        // The C-x C-w prefix path must be refused as well.
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('w'));
+        assert!(ed.minibuffer.is_none());
+        assert_eq!(ed.message, "Text is read-only");
+
+        // Undo and save are refused too.
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('u'));
+        assert_eq!(ed.buffer_text(), before);
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('s'));
+        assert!(ed.message.contains("read-only"));
+        assert_eq!(
+            ed.buffer.path.as_deref(),
+            Some(dir.canonicalize().unwrap().as_path())
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_refresh_keeps_point_on_the_same_entry() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+        let row = ed
+            .buffer
+            .lines
+            .iter()
+            .position(|line| line.iter().collect::<String>().contains("note.txt"))
+            .unwrap();
+        ed.buffer.point = Point::new(row, 0);
+
+        ed.handle_key(Key::ch('g'));
+        assert_eq!(
+            ed.buffer
+                .dired_row(ed.buffer.point.row)
+                .map(|e| e.name.as_str()),
+            Some("note.txt")
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_revert_refreshes_the_listing() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+        fs::write(dir.join("later.txt"), "later").unwrap();
+
+        ed.start_mx();
+        ed.minibuffer.as_mut().unwrap().set_text("revert-buffer");
+        ed.handle_key(Key::code(KeyCode::Enter));
+        let text = ed.buffer_text();
+        assert!(text.contains("later.txt"));
+        assert!(ed.message.contains("Refreshed"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dired_listing_is_clean_enough_to_quit() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+        ed.handle_key(Key::ch('m'));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('c'));
+        assert!(ed.should_quit);
+        assert!(ed.confirm.is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_and_quit_prompts_for_hidden_unsaved_buffers() {
+        let dir = temp_dir();
+        let dirty = dir.join("dirty.txt");
+        let clean = dir.join("clean.txt");
+        fs::write(&dirty, "").unwrap();
+        fs::write(&clean, "clean\n").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_file(dirty.clone());
+        ed.handle_key(Key::ch('x'));
+        ed.open_file(clean);
+
+        ed.handle_key(Key::ctrl('c'));
+        ed.handle_key(Key::ctrl('c'));
+        assert!(!ed.should_quit);
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Save changes to dirty.txt")));
+        ed.handle_key(Key::ch('y'));
+        assert!(ed.should_quit);
+        assert_eq!(fs::read_to_string(&dirty).unwrap(), "x");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn consecutive_kills_combine_into_one_yank() {
+        let mut ed = editor("one\ntwo\nthree");
+        for _ in 0..3 {
+            ed.handle_key(Key::ctrl('k'));
+        }
+        assert_eq!(ed.kill_ring.current(), Some("one\ntwo"));
+        ed.handle_key(Key::ctrl('y'));
+        assert_eq!(ed.buffer_text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn minibuffer_c_y_yanks_the_kill_ring() {
+        let mut ed = editor("alpha");
+        ed.handle_key(Key::ctrl('k'));
+        ed.start_mx();
+        ed.handle_key(Key::ctrl('y'));
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("alpha"));
+        ed.handle_key(Key::ctrl('k'));
+        ed.handle_key(Key::ctrl('y'));
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("alphaalpha"));
+    }
+
+    #[test]
+    fn redo_is_bound_to_c_x_c_r() {
+        let mut ed = editor("");
+        ed.handle_key(Key::ch('a'));
+        ed.handle_key(Key::ctrl('/'));
+        assert_eq!(ed.buffer_text(), "");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('r'));
+        assert_eq!(ed.buffer_text(), "a");
+        assert_eq!(ed.message, "Redo");
+    }
+
+    #[test]
+    fn opening_several_files_gives_each_one_a_tab() {
+        let dir = temp_dir();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        fs::write(&first, "first\n").unwrap();
+        fs::write(&second, "second\n").unwrap();
+        let mut ed = Editor::open_files(vec![first, second], Config::default()).unwrap();
+        assert_eq!(ed.tab_count(), 2);
+        assert_eq!(ed.buffer_text(), "first\n");
+        ed.switch_tab(1);
+        assert_eq!(ed.buffer_text(), "second\n");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -4267,6 +5075,127 @@ mod tests {
         assert_eq!(ed.buffer_text(), " two");
         ed.handle_key(Key::ctrl('y'));
         assert_eq!(ed.buffer_text(), "one two");
+    }
+
+    #[test]
+    fn rectangle_mark_kills_with_c_w_and_yanks_with_c_y() {
+        let mut ed = editor("abcdef\nghijkl\nmnopqr");
+        ed.handle_key(Key::ctrl('f'));
+        rectangle_mark(&mut ed);
+        ed.handle_key(Key::ctrl('n'));
+        ed.handle_key(Key::ctrl('f'));
+        ed.handle_key(Key::ctrl('f'));
+        assert_eq!(
+            ed.buffer.rectangle(),
+            Some(crate::buffer::Rectangle {
+                top: 0,
+                bottom: 1,
+                left: 1,
+                right: 3,
+            })
+        );
+
+        ed.handle_key(Key::ctrl('w'));
+        assert_eq!(ed.buffer_text(), "adef\ngjkl\nmnopqr");
+        assert!(ed.buffer.rectangle_mode());
+        assert_eq!(ed.buffer.point, Point::new(0, 1));
+        ed.handle_key(Key::ctrl('y'));
+        assert_eq!(ed.buffer_text(), "abcdef\nghijkl\nmnopqr");
+
+        ed.handle_key(Key::ctrl('/'));
+        assert_eq!(ed.buffer_text(), "adef\ngjkl\nmnopqr");
+    }
+
+    #[test]
+    fn rectangle_copy_and_explicit_yank() {
+        let mut ed = editor("abcdef\nghijkl\nmnopqr");
+        ed.handle_key(Key::ctrl('f'));
+        rectangle_mark(&mut ed);
+        ed.handle_key(Key::ctrl('n'));
+        ed.handle_key(Key::ctrl('f'));
+        ed.handle_key(Key::ctrl('f'));
+        ed.handle_key(Key::alt('w'));
+
+        ed.handle_key(Key::alt('>'));
+        ed.handle_key(Key::ctrl('a'));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('r'));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "abcdef\nghijkl\nbcmnopqr\nhi");
+        assert_eq!(ed.message, "Yanked rectangle");
+    }
+
+    #[test]
+    fn string_rectangle_prompts_and_inserts_on_each_row() {
+        let mut ed = editor("one\ntwo\nthree");
+        rectangle_mark(&mut ed);
+        ed.handle_key(Key::ctrl('n'));
+        ed.handle_key(Key::ctrl('f'));
+
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('r'));
+        ed.handle_key(Key::ch('t'));
+        assert!(ed
+            .minibuffer
+            .as_ref()
+            .is_some_and(|mb| mb.prompt == "String rectangle: "));
+        ed.minibuffer.as_mut().unwrap().set_text("// ");
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.buffer_text(), "// one\n// two\nthree");
+    }
+
+    #[test]
+    fn rectangle_delete_and_mode_cancellation() {
+        let mut ed = editor("abcdef\nxyzw\n123456");
+        ed.handle_key(Key::ctrl('f'));
+        rectangle_mark(&mut ed);
+        ed.handle_key(Key::ctrl('n'));
+        ed.handle_key(Key::ctrl('f'));
+        ed.handle_key(Key::ctrl('f'));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('r'));
+        ed.handle_key(Key::ch('d'));
+        assert_eq!(ed.buffer_text(), "adef\nxw\n123456");
+        assert!(ed.buffer.rectangle_mode());
+
+        ed.handle_key(Key::ctrl('g'));
+        assert!(!ed.buffer.rectangle_mode());
+
+        rectangle_mark(&mut ed);
+        assert!(ed.buffer.rectangle_mode());
+        ed.handle_key(Key::ctrl(' '));
+        assert!(!ed.buffer.rectangle_mode());
+    }
+
+    #[test]
+    fn rectangle_commands_without_a_selection_report_it() {
+        let mut ed = editor("abc");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('r'));
+        ed.handle_key(Key::ch('k'));
+        assert_eq!(ed.message, "No rectangle selected");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('r'));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.message, "No rectangle to yank");
+    }
+
+    #[test]
+    fn dired_refuses_rectangle_edits() {
+        let dir = temp_dir();
+        fs::write(dir.join("note.txt"), "hello").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_dired(dir.clone());
+        let before = ed.buffer_text();
+        ed.buffer.point = Point::new(1, 0);
+        rectangle_mark(&mut ed);
+        ed.buffer.move_vertical(1);
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('r'));
+        ed.handle_key(Key::ch('d'));
+        assert_eq!(ed.message, "Text is read-only");
+        assert_eq!(ed.buffer_text(), before);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -4952,22 +5881,54 @@ mod tests {
     }
 
     #[test]
-    fn quit_warns_about_hidden_unsaved_buffers() {
+    fn quit_prompts_to_save_hidden_unsaved_buffers() {
         let dir = temp_dir();
-        let path = dir.join("clean.txt");
-        fs::write(&path, "clean\n").unwrap();
+        let dirty = dir.join("dirty.txt");
+        let clean = dir.join("clean.txt");
+        fs::write(&dirty, "dirty\n").unwrap();
+        fs::write(&clean, "clean\n").unwrap();
         let mut ed = editor("");
+        ed.open_file(dirty.clone());
         ed.handle_key(Key::ch('x'));
-        ed.open_file(path);
-        assert_eq!(ed.tab_count(), 1);
+        ed.open_file(clean);
         assert_eq!(ed.buffer_text(), "clean\n");
+
         ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('c'));
         assert!(!ed.should_quit);
-        assert_eq!(ed.buffer_text(), "clean\n");
         assert!(ed
             .prompt_for_quit()
-            .is_some_and(|question| question.contains("other buffer")));
+            .is_some_and(|question| question.contains("Save changes to dirty.txt")));
+
+        // Declining keeps the buffer modified and warns once more.
+        ed.handle_key(Key::ch('n'));
+        assert!(!ed.should_quit);
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Modified buffers remain")));
+        ed.handle_key(Key::ch('n'));
+        assert!(!ed.should_quit);
+        assert_eq!(ed.buffer_text(), "clean\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quit_saves_a_hidden_buffer_when_asked() {
+        let dir = temp_dir();
+        let dirty = dir.join("dirty.txt");
+        let clean = dir.join("clean.txt");
+        fs::write(&dirty, "dirty\n").unwrap();
+        fs::write(&clean, "clean\n").unwrap();
+        let mut ed = editor("");
+        ed.open_file(dirty.clone());
+        ed.handle_key(Key::ch('x'));
+        ed.open_file(clean);
+
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('c'));
+        ed.handle_key(Key::ch('y'));
+        assert!(ed.should_quit);
+        assert_eq!(fs::read_to_string(&dirty).unwrap(), "xdirty\n");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -4980,12 +5941,15 @@ mod tests {
         ed.close_tab();
         assert_eq!(ed.tab_count(), 1);
         assert!(!ed.should_quit);
+        assert!(ed.buffers.iter().any(|slot| slot
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.text() == "x")));
+        // An unnamed hidden buffer has nowhere to be saved, so quitting
+        // discards it instead of prompting.
         ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('c'));
-        assert!(!ed.should_quit);
-        assert!(ed
-            .prompt_for_quit()
-            .is_some_and(|question| question.contains("other buffer")));
+        assert!(ed.should_quit);
     }
 
     #[test]

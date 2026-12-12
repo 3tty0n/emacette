@@ -8,6 +8,8 @@ Part of the [emacette user guide](README.md).
 above the mode line. The list updates while you type.
 
 - Opening a prompt lists all matching candidates immediately.
+- Prefix matching ignores case: `readme` matches `README.md`. Accepting a
+  candidate inserts its actual spelling, including the original capitalisation.
 - `TAB` selects the first candidate, then cycles forward through the
   current candidate set; `S-TAB` cycles backward.
 - `C-n` / `C-p` (and `Down` / `Up`) select the next / previous candidate
@@ -16,11 +18,14 @@ above the mode line. The list updates while you type.
 - If no menu is open, `TAB` extends the input to the longest common prefix.
 - Editing, deleting, or moving the cursor resets the cycle and refreshes the
   list.
-- `RET` accepts the current input. In `find-file`, `RET` on an existing
-  directory opens a [dired](dired.md) listing; in `write-file` it stays in the
-  prompt so the file name can be completed inside that directory.
-- A unique candidate is selected with `TAB`, but opening a prompt does not
-  insert it automatically.
+- `RET` accepts the current input. In `find-file`, an existing typed path wins;
+  otherwise `RET` opens the highlighted candidate, so `readme` followed by
+  `RET` opens `README.md` without pressing `TAB` first. In `find-file`, `RET`
+  on an existing directory opens a [dired](dired.md) listing; in `write-file`
+  it stays in the prompt so the file name can be completed inside that
+  directory.
+- `TAB` inserts the selected candidate. A unique candidate is selected with
+  `TAB`, but opening a prompt does not insert it automatically.
 
 ### Path completion
 

@@ -57,7 +57,7 @@ make bench                 # startup comparison
 ```text
 src/main.rs         CLI, terminal lifecycle, event/render loop
 src/editor.rs       editor state, key dispatch, tabs, M-x commands
-src/buffer.rs       text buffer, point/mark, undo/redo, kill ring
+src/buffer.rs       text buffer, point/mark and rectangles, undo/redo, kill ring
 src/key.rs          terminal-independent key types and control normalization
 src/minibuffer.rs   minibuffer prompt, history, and editing
 src/completion.rs   editor-side completion candidates

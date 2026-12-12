@@ -41,6 +41,7 @@ Requires Rust 1.74 or newer. See [Installation](docs/user/install.md) for
 ```sh
 emacette                 # scratch buffer
 emacette FILE            # open or create a file
+emacette FILE...         # open files, one tab each
 emacette DIR             # list a directory (dired)
 emacette +42 FILE        # start at line 42
 emacette --help          # print the key bindings
@@ -54,11 +55,12 @@ A few keys to get going:
 | Incremental search | `C-s` / `C-r` |
 | Run a command | `M-x` |
 | Set mark / select a region | `C-SPC` |
+| Rectangle selection | `C-x SPC` |
 | Kill / copy / yank | `C-w` / `M-w` / `C-y` |
 | Split below / right | `C-x 2` / `C-x 3` |
 | Move to the other window | `C-x o` |
 | New / close tab | `C-x t 2` / `C-x t 0` |
-| Undo | `C-/` or `C-_` |
+| Undo / redo | `C-/` or `C-_` / `C-x C-r` |
 | Help | `F1` |
 
 ## Features
@@ -68,8 +70,10 @@ A few keys to get going:
 - Familiar key bindings for movement, marking, killing, yanking, and undo.
 - A real minibuffer with history and completion for `M-x`, file names, and
   `write-file`.
-- Mark and region support, a shared kill ring, and undo/redo grouped per
-  command.
+- Mark and region support, a shared kill ring that combines consecutive
+  kills, and undo/redo grouped per command.
+- Rectangle selection (`C-x SPC`) with kill, copy, yank, string, clear, and
+  open rectangle commands.
 - Incremental search forward and backward, with case-sensitive matching when
   the query contains uppercase characters.
 - In-editor help overlay (`F1`) covering the bindings and commands.
@@ -79,7 +83,9 @@ A few keys to get going:
 - Millisecond startup; a single binary with nothing else to install.
 - Only changed screen rows are repainted, so editing stays responsive over
   SSH and inside tmux.
-- Multiple tabs, each with its own window layout, and a tab bar.
+- Multiple tabs, each with its own window layout, and a tab bar. Several file
+  arguments open in separate tabs, and modified hidden tabs are offered for
+  saving on quit.
 - Window splits (`C-x 2`, `C-x 3`) with independent cursors and scrolling;
   each pane can show its own file; `C-x C-f` does not create a tab.
 - Dired-style directory listings: open a directory and navigate it with

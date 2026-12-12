@@ -86,9 +86,15 @@ fn find_file_prompt_opens_a_file() {
 #[test]
 fn find_file_keeps_a_modified_buffer_hidden() {
     let dir = temp_dir();
+    let dirty = dir.join("dirty.txt");
     let target = dir.join("other.txt");
+    fs::write(&dirty, "").unwrap();
     fs::write(&target, "other\n").unwrap();
     let mut ed = editor("");
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
+    clear_minibuffer(&mut ed);
+    type_text(&mut ed, dirty.to_str().unwrap());
+    press(&mut ed, &[ENTER]);
     type_text(&mut ed, "dirty");
     press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
     clear_minibuffer(&mut ed);
@@ -100,7 +106,7 @@ fn find_file_keeps_a_modified_buffer_hidden() {
     assert!(!ed.should_quit);
     assert!(ed
         .prompt_for_quit()
-        .is_some_and(|question| question.contains("other buffer")));
+        .is_some_and(|question| question.contains("Save changes to dirty.txt")));
 }
 
 #[test]

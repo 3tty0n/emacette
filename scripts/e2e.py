@@ -89,6 +89,34 @@ def test_undo_key():
     check("C-_ (0x1f) undoes typing", code == 0 and content == "", repr(content))
 
 
+def test_rectangle_selection():
+    path = tmpfile("abcd\nwxyz\n")
+    code, out, _ = run(
+        [BIN, path],
+        [
+            b"\x18 ",
+            b"\x06",
+            b"\x0e",
+            b"\x06",
+            b"\x17",
+            b"\x19",
+            b"\x18\x13",
+            b"\x18\x03",
+        ],
+        cols=COLS,
+        rows=ROWS,
+        expect=b"emacette",
+    )
+    with open(path, encoding="utf-8") as handle:
+        content = handle.read()
+    check(
+        "rectangle kill and yank restore the block",
+        code == 0 and content == "abcd\nwxyz\n",
+        repr(content),
+    )
+    check("rectangle mode is shown in the modeline", "Rect" in body_screen(out))
+
+
 def test_mark_and_kill_region():
     path = tmpfile("hello world\n")
     code, out, _ = run(
@@ -799,6 +827,7 @@ def main():
     test_japanese_input()
     test_undo_key()
     test_mark_and_kill_region()
+    test_rectangle_selection()
     test_region_delete_and_copy()
     test_find_file_tab_completion()
     test_minibuffer_menus_open_immediately()
