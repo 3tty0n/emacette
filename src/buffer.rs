@@ -190,6 +190,9 @@ struct UndoGroup {
     coalesce: Option<Coalesce>,
 }
 
+/// Maximum number of entries kept in the mark ring (Emacs's `mark-ring-max`).
+pub const MARK_RING_MAX: usize = 16;
+
 pub struct Buffer {
     pub lines: Vec<Line>,
     pub point: Point,
@@ -199,6 +202,9 @@ pub struct Buffer {
     /// explicit region commands, but the range is not highlighted and
     /// ordinary typing does not replace it.
     mark_active: bool,
+    /// Previously set marks, most recent last. `C-u C-SPC` cycles through
+    /// it with `pop_mark`.
+    mark_ring: Vec<Point>,
     /// Rectangle-mark mode: an active mark selects a rectangle instead of a
     /// contiguous region.  The mode stays on after killing a rectangle so the
     /// next yank can restore it.
@@ -274,6 +280,7 @@ impl Buffer {
             point: Point::default(),
             mark: None,
             mark_active: false,
+            mark_ring: Vec::new(),
             rectangle_mode: false,
             path,
             dired_dir: None,
@@ -619,7 +626,12 @@ impl Buffer {
     }
 
     pub fn word_forward_point(&self) -> Point {
-        let mut p = self.point;
+        self.word_forward_point_from(self.point)
+    }
+
+    /// `forward-word` from an arbitrary position.
+    pub fn word_forward_point_from(&self, from: Point) -> Point {
+        let mut p = from;
         while let Some(c) = self.char_after(p) {
             if is_word_char(c) {
                 break;
@@ -1078,7 +1090,30 @@ impl Buffer {
     }
 
     pub fn set_mark(&mut self) {
+        self.push_mark_ring(self.point);
         self.push_mark(self.point, true);
+    }
+
+    fn push_mark_ring(&mut self, point: Point) {
+        if self.mark_ring.last() == Some(&point) {
+            return;
+        }
+        self.mark_ring.push(point);
+        if self.mark_ring.len() > MARK_RING_MAX {
+            self.mark_ring.remove(0);
+        }
+    }
+
+    /// `C-u C-SPC`: move point to the most recent mark-ring entry and move
+    /// that entry to the front of the ring, so repeated presses cycle through
+    /// the marks in turn.
+    pub fn pop_mark(&mut self) -> Option<Point> {
+        let point = self.mark_ring.pop()?;
+        self.point = point;
+        self.goal_col = None;
+        self.last_yank = None;
+        self.mark_ring.insert(0, point);
+        Some(point)
     }
 
     /// Set the mark at `point`. `activate` controls whether the mark starts
@@ -1344,6 +1379,75 @@ impl Buffer {
         removed
     }
 
+    /// `C-k` with a numeric argument: kill `count` lines starting at point as
+    /// a single kill-ring entry. The newline after the last killed line goes
+    /// too, unless that would eat into nothing (end of buffer).
+    pub fn kill_lines(&mut self, count: usize, kill_ring: &mut KillRing) -> String {
+        if count <= 1 {
+            return self.kill_line(kill_ring);
+        }
+        let row = self.point.row;
+        let col = self.point.col;
+        let last = self.lines.len() - 1;
+        let end = (row + count - 1).min(last);
+
+        let mut removed = String::new();
+        removed.push_str(&self.lines[row][col..].iter().collect::<String>());
+        for r in (row + 1)..=end {
+            removed.push('\n');
+            removed.push_str(&self.lines[r].iter().collect::<String>());
+        }
+
+        let old;
+        if end < last {
+            // The newline after the killed range goes as well: the line
+            // below moves up to join the remainder of the starting line.
+            removed.push('\n');
+            old = self.lines[row..=end + 1].to_vec();
+            self.lines[row].truncate(col);
+            let next = self.lines[end + 1].clone();
+            self.lines[row].extend(next);
+            self.lines.drain(row + 1..=end + 1);
+        } else {
+            old = self.lines[row..=end].to_vec();
+            self.lines[row].truncate(col);
+            self.lines.drain(row + 1..=end);
+        }
+        self.record(row, old, 1);
+        self.goal_col = None;
+        kill_ring.push_kill(&removed, false);
+        removed
+    }
+
+    /// `M-d` with a numeric argument: kill `count` words as one entry.
+    pub fn kill_words_forward(&mut self, count: usize, kill_ring: &mut KillRing) -> String {
+        let mut removed = String::new();
+        for _ in 0..count.max(1) {
+            let end = self.word_forward_point();
+            if end == self.point {
+                break;
+            }
+            removed.push_str(&self.delete_range(self.point, end));
+        }
+        kill_ring.push_kill(&removed, false);
+        removed
+    }
+
+    /// `M-DEL` with a numeric argument: kill `count` words as one entry.
+    pub fn kill_words_backward(&mut self, count: usize, kill_ring: &mut KillRing) -> String {
+        let mut removed = String::new();
+        for _ in 0..count.max(1) {
+            let start = self.word_backward_point();
+            if start == self.point {
+                break;
+            }
+            let text = self.delete_range(start, self.point);
+            removed.insert_str(0, &text);
+        }
+        kill_ring.push_kill(&removed, true);
+        removed
+    }
+
     pub fn yank(&mut self, kill_ring: &mut KillRing) -> bool {
         let Some(text) = kill_ring.current().map(str::to_string) else {
             return false;
@@ -1434,6 +1538,543 @@ impl Buffer {
         self.record(start, old, end - start + 1);
         self.goal_col = None;
         removed
+    }
+
+    // --------------------------------------------------- lines and sentences
+
+    fn is_hspace(c: char) -> bool {
+        c == ' ' || c == '\t'
+    }
+
+    fn is_blank_line(line: &Line) -> bool {
+        line.iter().all(|c| Self::is_hspace(*c))
+    }
+
+    fn is_sentence_punct(c: char) -> bool {
+        matches!(c, '.' | '!' | '?')
+    }
+
+    /// Closing symbols that may follow sentence-ending punctuation.
+    fn is_closing_symbol(c: char) -> bool {
+        matches!(
+            c,
+            '"' | '\'' | '`' | ')' | ']' | '}' | '»' | '›' | '”' | '’'
+        )
+    }
+
+    fn char_eq_fold(a: char, b: char) -> bool {
+        a == b || a.to_lowercase().eq(b.to_lowercase())
+    }
+
+    /// The first and last row of the paragraph containing or following `p`.
+    /// A paragraph is a run of consecutive non-blank lines; blank lines do
+    /// not belong to any paragraph.
+    pub fn paragraph_bounds(&self, p: Point) -> Option<(usize, usize)> {
+        if !Self::is_blank_line(&self.lines[p.row]) {
+            let mut first = p.row;
+            while first > 0 && !Self::is_blank_line(&self.lines[first - 1]) {
+                first -= 1;
+            }
+            let mut last = p.row;
+            while last + 1 < self.lines.len() && !Self::is_blank_line(&self.lines[last + 1]) {
+                last += 1;
+            }
+            Some((first, last))
+        } else {
+            let mut row = p.row + 1;
+            while row < self.lines.len() && Self::is_blank_line(&self.lines[row]) {
+                row += 1;
+            }
+            if row >= self.lines.len() {
+                return None;
+            }
+            let mut last = row;
+            while last + 1 < self.lines.len() && !Self::is_blank_line(&self.lines[last + 1]) {
+                last += 1;
+            }
+            Some((row, last))
+        }
+    }
+
+    /// The first non-blank character of the paragraph's first line.
+    fn paragraph_text_start(&self, first: usize) -> Point {
+        let line = &self.lines[first];
+        let col = line
+            .iter()
+            .position(|c| !Self::is_hspace(*c))
+            .unwrap_or(line.len());
+        Point::new(first, col)
+    }
+
+    /// After a sentence end at (`row`, `col`), skip the whitespace run
+    /// (including line breaks inside the paragraph) and return the start of
+    /// the next sentence.
+    fn after_sentence_end(&self, row: usize, mut col: usize, last: usize) -> Point {
+        let mut row = row;
+        loop {
+            let line = &self.lines[row];
+            while col < line.len() && Self::is_hspace(line[col]) {
+                col += 1;
+            }
+            if col < line.len() {
+                return Point::new(row, col);
+            }
+            if row == last {
+                return Point::new(last, line.len());
+            }
+            row += 1;
+            col = 0;
+        }
+    }
+
+    /// The start of the sentence after `from`: sentence ends are `.` `!` `?`
+    /// (plus closing symbols) followed by whitespace or the end of a line.
+    /// Paragraph boundaries end sentences too; without one, the paragraph
+    /// end is returned.
+    pub fn forward_sentence_point(&self, from: Point) -> Point {
+        let Some((first, last)) = self.paragraph_bounds(from) else {
+            let row = self.lines.len() - 1;
+            return Point::new(row, self.lines[row].len());
+        };
+        let mut row = if from.row < first { first } else { from.row };
+        let mut col = if from.row == row {
+            from.col
+        } else {
+            self.paragraph_text_start(first).col
+        };
+        loop {
+            let line = &self.lines[row];
+            while col < line.len() {
+                if Self::is_sentence_punct(line[col]) {
+                    let mut end = col;
+                    while end < line.len()
+                        && (Self::is_sentence_punct(line[end])
+                            || Self::is_closing_symbol(line[end]))
+                    {
+                        end += 1;
+                    }
+                    if end < line.len() && !Self::is_hspace(line[end]) {
+                        // Not followed by whitespace or EOL: not a sentence
+                        // end (e.g. "end.stop").
+                        col = end;
+                        continue;
+                    }
+                    return self.after_sentence_end(row, end, last);
+                }
+                col += 1;
+            }
+            if row == last {
+                let len = self.lines[last].len();
+                return Point::new(last, len);
+            }
+            row += 1;
+            col = 0;
+        }
+    }
+
+    /// The start of the sentence containing `from`.  If `from` already sits
+    /// at a sentence start, the previous sentence start is returned; without
+    /// one, the paragraph start.
+    pub fn backward_sentence_point(&self, from: Point) -> Point {
+        let (first, last) = if Self::is_blank_line(&self.lines[from.row]) {
+            let mut row = from.row;
+            while row > 0 && Self::is_blank_line(&self.lines[row]) {
+                row -= 1;
+            }
+            if row == 0 && Self::is_blank_line(&self.lines[0]) {
+                return Point::new(0, 0);
+            }
+            let mut start = row;
+            while start > 0 && !Self::is_blank_line(&self.lines[start - 1]) {
+                start -= 1;
+            }
+            (start, row)
+        } else {
+            self.paragraph_bounds(from).unwrap()
+        };
+        let mut row = from.row;
+        loop {
+            let line = &self.lines[row];
+            let mut i = if row == from.row {
+                from.col
+            } else {
+                line.len()
+            };
+            while i > 0 {
+                i -= 1;
+                if !Self::is_sentence_punct(line[i]) {
+                    continue;
+                }
+                let mut end = i + 1;
+                while end < line.len()
+                    && (Self::is_sentence_punct(line[end]) || Self::is_closing_symbol(line[end]))
+                {
+                    end += 1;
+                }
+                if end < line.len() && !Self::is_hspace(line[end]) {
+                    continue;
+                }
+                let candidate = self.after_sentence_end(row, end, last);
+                if candidate < from {
+                    return candidate;
+                }
+            }
+            if row == first {
+                break;
+            }
+            row -= 1;
+        }
+        self.paragraph_text_start(first)
+    }
+
+    /// `M-k`: kill from point to the end of the current sentence.
+    pub fn kill_sentence(&mut self, kill_ring: &mut KillRing) -> String {
+        let target = self.forward_sentence_point(self.point);
+        if target <= self.point {
+            return String::new();
+        }
+        let removed = self.delete_range(self.point, target);
+        kill_ring.push_kill(&removed, false);
+        removed
+    }
+
+    /// `M-t`: exchange the current line with the previous one, leaving point
+    /// where it was.
+    pub fn transpose_lines(&mut self) -> bool {
+        let row = self.point.row;
+        if row == 0 {
+            return false;
+        }
+        let old = self.lines[row - 1..=row].to_vec();
+        self.lines.swap(row - 1, row);
+        self.record(row - 1, old, 2);
+        if self.point.col > self.lines[row].len() {
+            self.point.col = self.lines[row].len();
+        }
+        self.goal_col = None;
+        true
+    }
+
+    /// `M-^` (`delete-indentation`): join the current line to the previous
+    /// one, deleting the newline and the indentation, and leaving one space
+    /// at the join unless it sits at a line boundary or next to a bracket.
+    /// Repeatedly joins across blank lines, as Emacs does.
+    pub fn join_line(&mut self) -> bool {
+        let mut row = self.point.row;
+        let mut joined = false;
+        while row > 0 {
+            let upper = self.lines[row - 1].clone();
+            let lower = self.lines[row].clone();
+            let mut head = upper.clone();
+            while matches!(head.last(), Some(' ') | Some('\t')) {
+                head.pop();
+            }
+            let mut tail = lower.clone();
+            while matches!(tail.first(), Some(' ') | Some('\t')) {
+                tail.remove(0);
+            }
+            let join_col = head.len();
+            let mut space = false;
+            if join_col > 0 && !tail.is_empty() {
+                let prev = head[join_col - 1];
+                let next = tail[0];
+                let no_prev = matches!(prev, '(' | '[' | '{' | '"' | '\'');
+                let no_next = matches!(next, ')' | ']' | '}');
+                space = !no_prev && !no_next;
+            }
+            let mut merged = head;
+            if space {
+                merged.push(' ');
+            }
+            merged.extend(tail);
+            let old = vec![upper, lower];
+            self.lines.splice(row - 1..=row, [merged]);
+            self.record(row - 1, old, 1);
+            self.point = Point::new(row - 1, join_col + usize::from(space));
+            joined = true;
+            if join_col > 0 {
+                // The character before point is no longer a newline.
+                break;
+            }
+            row -= 1;
+        }
+        self.goal_col = None;
+        joined
+    }
+
+    /// `C-M-o` (`split-line`): split the current line after point (skipping
+    /// trailing whitespace); the new line is indented to the split column.
+    pub fn split_line(&mut self) {
+        let row = self.point.row;
+        let line = &self.lines[row];
+        let mut col = self.point.col.min(line.len());
+        while col < line.len() && Self::is_hspace(line[col]) {
+            col += 1;
+        }
+        let old = line.clone();
+        let remainder: Line = line[col..].to_vec();
+        let mut moved: Line = vec![' '; col];
+        moved.extend(remainder);
+        self.lines[row].truncate(col);
+        self.lines.insert(row + 1, moved);
+        self.record(row, vec![old], 2);
+        self.point = Point::new(row, col);
+        self.goal_col = None;
+    }
+
+    /// `C-x C-o` (`delete-blank-lines`): on a non-blank line delete the blank
+    /// lines after it; on a blank line collapse the surrounding run to the
+    /// current line, or delete an isolated blank line entirely.
+    pub fn delete_blank_lines(&mut self) -> bool {
+        let row = self.point.row;
+        if !Self::is_blank_line(&self.lines[row]) {
+            let mut end = row;
+            while end + 1 < self.lines.len() && Self::is_blank_line(&self.lines[end + 1]) {
+                end += 1;
+            }
+            if end == row {
+                return false;
+            }
+            let old = self.lines[row + 1..=end].to_vec();
+            self.lines.drain(row + 1..=end);
+            self.record(row + 1, old, 1);
+            self.goal_col = None;
+            return true;
+        }
+
+        let mut start = row;
+        while start > 0 && Self::is_blank_line(&self.lines[start - 1]) {
+            start -= 1;
+        }
+        let mut last = row;
+        while last + 1 < self.lines.len() && Self::is_blank_line(&self.lines[last + 1]) {
+            last += 1;
+        }
+        if start == last {
+            // Isolated blank line: delete it, joining the neighbours.
+            let old = vec![self.lines[start].clone()];
+            self.lines.remove(start);
+            self.record(start, old, 1);
+            self.point = if start == 0 {
+                Point::new(0, 0)
+            } else {
+                Point::new(start - 1, self.lines[start - 1].len())
+            };
+        } else {
+            // Collapse the run to the current line.
+            let removed_before = row - start;
+            if removed_before > 0 {
+                let old = self.lines[start..row].to_vec();
+                self.lines.drain(start..row);
+                self.record(start, old, 1);
+            }
+            let cur = start;
+            let new_last = last - removed_before;
+            if cur < new_last {
+                let old = self.lines[cur + 1..=new_last].to_vec();
+                self.lines.drain(cur + 1..=new_last);
+                self.record(cur + 1, old, 1);
+            }
+            self.point = Point::new(cur, self.point.col.min(self.lines[cur].len()));
+        }
+        self.goal_col = None;
+        true
+    }
+
+    /// `C-x TAB` (`indent-rigidly`): shift the region (or the current line)
+    /// by `delta` columns.  Blank lines are left alone when shifting right.
+    pub fn indent_rigidly(&mut self, start: Point, end: Point, delta: isize) {
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if delta == 0 {
+            return;
+        }
+        for row in start.row..=end.row {
+            let old = self.lines[row].clone();
+            if delta > 0 {
+                if Self::is_blank_line(&old) {
+                    continue;
+                }
+                let mut shifted: Line = vec![' '; delta as usize];
+                shifted.extend(old.iter().copied());
+                self.lines[row] = shifted;
+                if row == self.point.row && self.point.col <= old.len() {
+                    self.point.col += delta as usize;
+                }
+            } else {
+                let want = delta.unsigned_abs();
+                let lead = old
+                    .iter()
+                    .take_while(|c| Self::is_hspace(**c))
+                    .count()
+                    .min(want);
+                if lead == 0 {
+                    continue;
+                }
+                self.lines[row].drain(0..lead);
+            }
+            self.record(row, vec![old], 1);
+        }
+        self.goal_col = None;
+    }
+
+    /// `C-M-\` (`indent-region`): re-indent each line to the indentation of
+    /// the line above it, emacette's auto-indent model.  The first line keeps
+    /// its own indentation.
+    pub fn indent_region(&mut self, start: Point, end: Point) -> usize {
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let first_row = start.row;
+        let mut changed = 0;
+        for row in first_row..=end.row {
+            if row == 0 {
+                continue;
+            }
+            let prev = &self.lines[row - 1];
+            let want = prev.iter().take_while(|c| Self::is_hspace(**c)).count();
+            let line = &self.lines[row];
+            let have = line.iter().take_while(|c| Self::is_hspace(**c)).count();
+            if have == want {
+                continue;
+            }
+            let old = line.clone();
+            let content: Line = old.iter().skip(have).copied().collect();
+            let mut rebuilt: Line = vec![' '; want];
+            rebuilt.extend(content);
+            self.lines[row] = rebuilt;
+            self.record(row, vec![old], 1);
+            changed += 1;
+        }
+        self.goal_col = None;
+        changed
+    }
+
+    /// `M-h` (`mark-paragraph`): point at the paragraph start, mark at the
+    /// paragraph end.
+    pub fn mark_paragraph(&mut self) -> bool {
+        let Some((first, last)) = self.paragraph_bounds(self.point) else {
+            return false;
+        };
+        let start = self.paragraph_text_start(first);
+        let end = Point::new(last, self.lines[last].len());
+        self.set_point(start);
+        self.push_mark(end, true);
+        true
+    }
+
+    /// `C-M-@` (`mark-word`): set the mark one word forward from point.
+    pub fn mark_word(&mut self) -> bool {
+        let end = self.word_forward_point();
+        if end == self.point {
+            return false;
+        }
+        self.push_mark(end, true);
+        true
+    }
+
+    /// `M-z` (`zap-to-char`): kill from point through the `n`th occurrence of
+    /// `c`, case-insensitively when `fold` is set.
+    pub fn zap_to_char(&mut self, c: char, fold: bool, n: usize, kill_ring: &mut KillRing) -> bool {
+        let n = n.max(1);
+        let mut count = 0;
+        let mut found = None;
+        'outer: for row in self.point.row..self.lines.len() {
+            let line = &self.lines[row];
+            let from = if row == self.point.row {
+                self.point.col
+            } else {
+                0
+            };
+            for (col, &ch) in line.iter().enumerate().skip(from) {
+                let hit = if fold {
+                    Self::char_eq_fold(ch, c)
+                } else {
+                    ch == c
+                };
+                if !hit {
+                    continue;
+                }
+                count += 1;
+                if count == n {
+                    found = Some(Point::new(row, col + 1));
+                    break 'outer;
+                }
+            }
+        }
+        let Some(end) = found else {
+            return false;
+        };
+        let removed = self.delete_range(self.point, end);
+        kill_ring.push_kill(&removed, false);
+        true
+    }
+
+    /// `M-=` (`count-words`): lines, sentences, words, and characters in the
+    /// region (or the whole buffer).  Sentence counting is a heuristic:
+    /// `.` `!` `?` plus closing symbols followed by whitespace or EOL.
+    pub fn word_stats(&self, range: Option<(Point, Point)>) -> (usize, usize, usize, usize) {
+        let last_row = self.lines.len() - 1;
+        let last_col = self.lines[last_row].len();
+        let (start, end) = range.unwrap_or((Point::new(0, 0), Point::new(last_row, last_col)));
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let lines = end.row - start.row + 1;
+        let mut chars = 0;
+        let mut words = 0;
+        let mut sentences = 0;
+        for row in start.row..=end.row {
+            let line = &self.lines[row];
+            let from = if row == start.row { start.col } else { 0 };
+            let to = if row == end.row {
+                end.col.min(line.len())
+            } else {
+                line.len()
+            };
+            chars += to.saturating_sub(from);
+            if row > start.row {
+                chars += 1; // the newline before this line
+            }
+            let mut in_word = false;
+            let mut col = from;
+            while col < to {
+                let c = line[col];
+                if c.is_whitespace() {
+                    in_word = false;
+                } else if !in_word {
+                    words += 1;
+                    in_word = true;
+                }
+                col += 1;
+            }
+            let mut col = from;
+            while col < to {
+                if !Self::is_sentence_punct(line[col]) {
+                    col += 1;
+                    continue;
+                }
+                let mut end_col = col;
+                while end_col < to
+                    && (Self::is_sentence_punct(line[end_col])
+                        || Self::is_closing_symbol(line[end_col]))
+                {
+                    end_col += 1;
+                }
+                if end_col >= to || line[end_col].is_whitespace() {
+                    sentences += 1;
+                }
+                col = end_col.max(col + 1);
+            }
+        }
+        (lines, sentences, words, chars)
     }
 
     /// Number of lines that contain only whitespace or comments.
@@ -2121,6 +2762,83 @@ mod tests {
     }
 
     #[test]
+    fn set_mark_fills_the_mark_ring_and_pop_mark_cycles() {
+        let mut buf = buffer("aaa\nbbb\nccc");
+        buf.set_mark(); // (0, 0)
+        buf.set_point(Point::new(2, 0));
+        buf.set_mark(); // (2, 0); ring: [(0, 0), (2, 0)]
+        assert_eq!(buf.pop_mark(), Some(Point::new(2, 0)));
+        assert_eq!(buf.point, Point::new(2, 0));
+        assert_eq!(buf.pop_mark(), Some(Point::new(0, 0)), "pop cycles");
+        assert_eq!(buf.pop_mark(), Some(Point::new(2, 0)), "and cycles again");
+    }
+
+    #[test]
+    fn set_mark_does_not_duplicate_the_same_point() {
+        let mut buf = buffer("abc");
+        buf.set_mark();
+        buf.set_mark();
+        // The ring holds one entry, and popping cycles through it.
+        assert_eq!(buf.pop_mark(), Some(Point::new(0, 0)));
+        assert_eq!(buf.pop_mark(), Some(Point::new(0, 0)));
+    }
+
+    #[test]
+    fn pop_mark_on_an_empty_ring_does_nothing() {
+        let mut buf = buffer("abc");
+        assert_eq!(buf.pop_mark(), None);
+        assert_eq!(buf.point, Point::new(0, 0));
+    }
+
+    #[test]
+    fn kill_lines_kills_several_lines_as_one_entry() {
+        let mut buf = buffer("aaa\nbbb\nccc\nddd");
+        let mut ring = KillRing::default();
+        let removed = buf.kill_lines(3, &mut ring);
+        assert_eq!(removed, "aaa\nbbb\nccc\n");
+        assert_eq!(buf.text(), "ddd");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.current(), Some("aaa\nbbb\nccc\n"));
+    }
+
+    #[test]
+    fn kill_lines_from_end_of_line_and_past_the_end() {
+        let mut buf = buffer("aaa\nbbb\nccc");
+        buf.set_point(Point::new(0, 3));
+        let mut ring = KillRing::default();
+        let removed = buf.kill_lines(2, &mut ring);
+        assert_eq!(removed, "\nbbb\n");
+        // Killing the newlines joins the lines around them.
+        assert_eq!(buf.text(), "aaaccc");
+
+        let mut buf = buffer("aaa\nbbb");
+        let mut ring = KillRing::default();
+        let removed = buf.kill_lines(5, &mut ring);
+        assert_eq!(removed, "aaa\nbbb");
+        assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn kill_words_with_a_count_stay_one_entry() {
+        let mut buf = buffer("one two three");
+        buf.set_point(Point::new(0, 4));
+        let mut ring = KillRing::default();
+        let removed = buf.kill_words_forward(2, &mut ring);
+        assert_eq!(removed, "two three");
+        assert_eq!(buf.text(), "one ");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.current(), Some("two three"));
+
+        let mut buf = buffer("one two three");
+        buf.set_point(Point::new(0, 13));
+        let mut ring = KillRing::default();
+        let removed = buf.kill_words_backward(2, &mut ring);
+        assert_eq!(removed, "two three");
+        assert_eq!(buf.text(), "one ");
+        assert_eq!(ring.current(), Some("two three"));
+    }
+
+    #[test]
     fn transpose_chars_works() {
         let mut buf = buffer("ab");
         buf.point = Point::new(0, 1);
@@ -2210,5 +2928,199 @@ mod tests {
         assert_eq!(buf.text(), "ac");
         buf.redo();
         assert_eq!(buf.text(), "aX\nYc");
+    }
+
+    #[test]
+    fn transpose_lines_swaps_with_previous() {
+        let mut buf = buffer("one\ntwo\nthree");
+        buf.point = Point::new(1, 1);
+        assert!(buf.transpose_lines());
+        assert_eq!(buf.text(), "two\none\nthree");
+        assert_eq!(buf.point, Point::new(1, 1));
+        buf.point = Point::new(0, 0);
+        assert!(!buf.transpose_lines());
+    }
+
+    #[test]
+    fn join_line_leaves_one_space() {
+        let mut buf = buffer("Hello\n  world");
+        buf.point = Point::new(1, 2);
+        assert!(buf.join_line());
+        assert_eq!(buf.text(), "Hello world");
+        assert_eq!(buf.point, Point::new(0, 6));
+    }
+
+    #[test]
+    fn join_line_collapses_blank_lines() {
+        let mut buf = buffer("aaa\n\n\nbbb");
+        buf.point = Point::new(3, 0);
+        assert!(buf.join_line());
+        assert_eq!(buf.text(), "aaa bbb");
+    }
+
+    #[test]
+    fn join_line_at_buffer_start_does_nothing() {
+        let mut buf = buffer("aaa");
+        buf.point = Point::new(0, 0);
+        assert!(!buf.join_line());
+        assert_eq!(buf.text(), "aaa");
+    }
+
+    #[test]
+    fn split_line_indents_the_moved_part() {
+        let mut buf = buffer("foo bar");
+        buf.point = Point::new(0, 4);
+        buf.split_line();
+        // The split keeps the text before point (including its spacing) on
+        // the first line and indents the moved part to the split column.
+        assert_eq!(buf.text(), "foo \n    bar");
+        assert_eq!(buf.point, Point::new(0, 4));
+    }
+
+    #[test]
+    fn delete_blank_lines_after_nonblank() {
+        let mut buf = buffer("a\n\n\n\nb");
+        buf.point = Point::new(0, 0);
+        assert!(buf.delete_blank_lines());
+        assert_eq!(buf.text(), "a\nb");
+    }
+
+    #[test]
+    fn delete_blank_lines_collapses_run_to_current() {
+        let mut buf = buffer("a\n\n\n\nb");
+        buf.point = Point::new(2, 0);
+        assert!(buf.delete_blank_lines());
+        assert_eq!(buf.text(), "a\n\nb");
+        // The current line survives.
+        assert_eq!(buf.point.row, 1);
+    }
+
+    #[test]
+    fn delete_blank_lines_removes_isolated_blank() {
+        let mut buf = buffer("a\n\nb");
+        buf.point = Point::new(1, 0);
+        assert!(buf.delete_blank_lines());
+        assert_eq!(buf.text(), "a\nb");
+        assert_eq!(buf.point, Point::new(0, 1));
+    }
+
+    #[test]
+    fn delete_blank_lines_noop_without_blanks() {
+        let mut buf = buffer("a\nb");
+        buf.point = Point::new(0, 0);
+        assert!(!buf.delete_blank_lines());
+    }
+
+    #[test]
+    fn indent_rigidly_shifts_region_right_and_left() {
+        let mut buf = buffer("aa\nbb");
+        buf.indent_rigidly(Point::new(0, 0), Point::new(1, 2), 2);
+        assert_eq!(buf.text(), "  aa\n  bb");
+        buf.indent_rigidly(Point::new(0, 0), Point::new(1, 2), -1);
+        assert_eq!(buf.text(), " aa\n bb");
+    }
+
+    #[test]
+    fn indent_rigidly_skips_blank_lines_when_shifting_right() {
+        let mut buf = buffer("aa\n\nbb");
+        buf.indent_rigidly(Point::new(0, 0), Point::new(2, 2), 4);
+        assert_eq!(buf.text(), "    aa\n\n    bb");
+    }
+
+    #[test]
+    fn indent_region_matches_previous_line_indentation() {
+        let mut buf = buffer("    aa\nbb\ncc");
+        let changed = buf.indent_region(Point::new(0, 0), Point::new(2, 2));
+        assert_eq!(changed, 2);
+        assert_eq!(buf.text(), "    aa\n    bb\n    cc");
+    }
+
+    #[test]
+    fn paragraph_bounds_skip_blank_lines() {
+        let buf = buffer("aa\nbb\n\ncc\ndd");
+        assert_eq!(buf.paragraph_bounds(Point::new(0, 0)), Some((0, 1)));
+        assert_eq!(buf.paragraph_bounds(Point::new(1, 2)), Some((0, 1)));
+        // From a blank line: the paragraph that follows.
+        assert_eq!(buf.paragraph_bounds(Point::new(2, 0)), Some((3, 4)));
+        // Trailing blanks have no paragraph after them.
+        let buf = buffer("aa\n\n");
+        assert_eq!(buf.paragraph_bounds(Point::new(1, 0)), None);
+    }
+
+    #[test]
+    fn mark_paragraph_selects_the_paragraph() {
+        let mut buf = buffer("one\n\ntwo\nthree\n\nfour");
+        buf.point = Point::new(2, 1);
+        assert!(buf.mark_paragraph());
+        assert_eq!(buf.point, Point::new(2, 0));
+        assert_eq!(buf.mark, Some(Point::new(3, 5)));
+        assert!(buf.region().is_some());
+    }
+
+    #[test]
+    fn mark_word_sets_mark_one_word_forward() {
+        let mut buf = buffer("hello world");
+        buf.point = Point::new(0, 0);
+        assert!(buf.mark_word());
+        assert_eq!(buf.mark, Some(Point::new(0, 5)));
+        assert_eq!(buf.point, Point::new(0, 0));
+    }
+
+    #[test]
+    fn sentence_movement_and_kill() {
+        let mut buf = buffer("One two. Three four!");
+        assert_eq!(buf.forward_sentence_point(buf.point), Point::new(0, 9));
+        buf.point = Point::new(0, 9);
+        assert_eq!(buf.backward_sentence_point(buf.point), Point::new(0, 0));
+        // From the middle of a sentence, backward finds its start.
+        buf.point = Point::new(0, 12);
+        assert_eq!(buf.backward_sentence_point(buf.point), Point::new(0, 9));
+
+        let mut buf = buffer("Hello world. Next sentence here.");
+        buf.point = Point::new(0, 0);
+        let mut ring = KillRing::default();
+        ring.begin_command();
+        let killed = buf.kill_sentence(&mut ring);
+        ring.end_command();
+        assert_eq!(killed, "Hello world. ");
+        assert_eq!(buf.text(), "Next sentence here.");
+        assert_eq!(ring.current(), Some("Hello world. "));
+    }
+
+    #[test]
+    fn zap_to_char_kills_through_the_character() {
+        let mut ring = KillRing::default();
+        let mut buf = buffer("say hello world");
+        buf.point = Point::new(0, 4);
+        assert!(buf.zap_to_char('w', false, 1, &mut ring));
+        assert_eq!(buf.text(), "say orld");
+        assert_eq!(ring.current(), Some("hello w"));
+
+        // Case-insensitive for lower-case input.
+        let mut buf = buffer("say Hello World");
+        buf.point = Point::new(0, 4);
+        assert!(buf.zap_to_char('w', true, 1, &mut ring));
+        assert_eq!(buf.text(), "say orld");
+
+        // The nth occurrence.
+        let mut buf = buffer("one two two two");
+        buf.point = Point::new(0, 0);
+        assert!(buf.zap_to_char('t', false, 3, &mut ring));
+        assert_eq!(buf.text(), "wo");
+
+        // Not found.
+        let mut buf = buffer("abc");
+        assert!(!buf.zap_to_char('z', false, 1, &mut ring));
+        assert_eq!(buf.text(), "abc");
+    }
+
+    #[test]
+    fn word_stats_counts_lines_words_and_sentences() {
+        let buf = buffer("one two.\nThree four!\n");
+        let (lines, sentences, words, chars) = buf.word_stats(None);
+        assert_eq!(lines, 3);
+        assert_eq!(sentences, 2);
+        assert_eq!(words, 4);
+        assert_eq!(chars, buf.render_text().chars().count());
     }
 }

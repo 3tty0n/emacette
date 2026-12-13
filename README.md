@@ -68,14 +68,22 @@ A few keys to get going:
 ### Emacs-style editing
 
 - Familiar key bindings for movement, marking, killing, yanking, and undo.
+- Numeric arguments (`C-u`, `M-<digit>`) for movement and editing commands,
+  and a mark ring with `C-u C-SPC` pop-mark.
 - A real minibuffer with history and completion for `M-x`, file names, and
   `write-file`.
 - Mark and region support, a shared kill ring that combines consecutive
   kills, and undo/redo grouped per command.
+- `M-%` query-replace with per-match answers (`y`/`n`/`!`/`.`/`^`), and
+  `M-x replace-string` for unconditional replacement; `C-x z` repeats the
+  last command.
+- Classic line and paragraph commands: `M-t`, `M-^`, `C-M-o`, `M-q`, `M-h`,
+  `M-k`, `M-z`, `C-x C-o`, `C-x TAB`, and `C-M-\`.
 - Rectangle selection (`C-x SPC`) with kill, copy, yank, string, clear, and
   open rectangle commands.
 - Incremental search forward and backward, with case-sensitive matching when
-  the query contains uppercase characters.
+  the query contains uppercase characters, `M-c` to toggle case, `C-w` to
+  yank the word at point, and faint highlighting of the other matches.
 - In-editor help overlay (`F1`) covering the bindings and commands.
 
 ### Fast in a terminal
@@ -190,8 +198,7 @@ documentation split by audience: user-facing behavior belongs under
   formatting.
 - Editor completion is prefix-based; there is no fuzzy matching.
 - Spell checking is English-only and needs a word list or hunspell dictionary.
-- No regex search, macros, rectangles, org-mode, or Emacs Lisp extension
-  language.
+- No regex search, macros, org-mode, or Emacs Lisp extension language.
 - Not intended for very large files: a 200k-line, 7.6 MB file takes about
   100 ms to first paint.
 

@@ -27,6 +27,28 @@ minibuffer completion, and [Spelling](spelling.md) for spell checking.
 - `search-backward` — incremental search backward.
 - `beginning-of-buffer` — move to the start.
 - `end-of-buffer` — move to the end.
+- `forward-sentence` / `backward-sentence` — move by sentence.
+- `kill-sentence` — kill to the end of the sentence.
+- `transpose-lines` — exchange the current line with the previous one.
+- `join-line` (`delete-indentation`) — join the current line to the previous.
+- `fill-paragraph` — re-wrap the paragraph around point at the fill column.
+- `mark-paragraph` — point at the paragraph start, mark at its end.
+- `mark-word` — set the mark one word forward.
+- `zap-to-char` — kill through the next occurrence of a character.
+- `delete-blank-lines` — delete the blank lines around point.
+- `indent-rigidly` — shift the region or current line to the right.
+- `indent-region` — re-indent the region.
+- `count-words` — report lines, sentences, words, and characters.
+- `set-fill-column` — change the fill column.
+- `repeat` — repeat the last command.
+
+## Replacing
+
+- `query-replace` — ask for two strings and replace occurrences one by one
+  (`SPC`/`y` yes, `n`/`DEL` no, `.` this one and quit, `!` all, `^` back,
+  `q` quit). See [Key bindings](keys.md) for the full loop.
+- `replace-string` — replace every occurrence from point to the end of the
+  buffer without asking.
 
 ## Rectangles
 
@@ -80,7 +102,8 @@ See [Rectangles](rectangles.md) for selection and key bindings.
 
 ## Regions
 
-- `set-mark-command` — set the mark.
+- `set-mark-command` — set the mark; with a numeric argument, pop the mark
+  ring instead (see [Key bindings](keys.md)).
 - `kill-region` — delete the region and save it to the kill ring.
 - `kill-ring-save` — copy the region to the kill ring.
 - `copy-region-as-kill` — alias for `kill-ring-save`.

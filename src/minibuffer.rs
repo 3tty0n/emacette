@@ -5,11 +5,28 @@ use crate::buffer::Point;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     FindFile,
-    WriteFile { then_quit: bool },
+    WriteFile {
+        then_quit: bool,
+    },
     GotoLine,
     Mx,
-    SpellReplace { start: Point, end: Point },
+    SpellReplace {
+        start: Point,
+        end: Point,
+    },
     RectangleString,
+    /// `M-%` / `M-x query-replace`: the string to replace.  `replace_all`
+    /// selects the `replace-string` flow instead of the query loop.
+    QueryReplaceFrom {
+        replace_all: bool,
+    },
+    /// The replacement string for a query-replace / replace-string run.
+    QueryReplaceTo {
+        from: String,
+        replace_all: bool,
+    },
+    ZapToChar,
+    SetFillColumn,
 }
 
 #[derive(Clone, Debug)]

@@ -75,6 +75,22 @@ pub enum Cmd {
     OtherWindow,
     DeleteWindow,
     DeleteOtherWindows,
+    QueryReplace,
+    ReplaceString,
+    TransposeLines,
+    JoinLine,
+    FillParagraph,
+    MarkParagraph,
+    ZapToChar,
+    CountWords,
+    SetFillColumn,
+    DeleteBlankLines,
+    IndentRigidly,
+    IndentRegion,
+    KillSentence,
+    ForwardSentence,
+    BackwardSentence,
+    Repeat,
 }
 
 pub const COMMANDS: &[(&str, Cmd)] = &[
@@ -142,6 +158,23 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("delete-other-windows", Cmd::DeleteOtherWindows),
     ("beginning-of-buffer", Cmd::Beginning),
     ("end-of-buffer", Cmd::End),
+    ("query-replace", Cmd::QueryReplace),
+    ("replace-string", Cmd::ReplaceString),
+    ("transpose-lines", Cmd::TransposeLines),
+    ("join-line", Cmd::JoinLine),
+    ("delete-indentation", Cmd::JoinLine),
+    ("fill-paragraph", Cmd::FillParagraph),
+    ("mark-paragraph", Cmd::MarkParagraph),
+    ("zap-to-char", Cmd::ZapToChar),
+    ("count-words", Cmd::CountWords),
+    ("set-fill-column", Cmd::SetFillColumn),
+    ("delete-blank-lines", Cmd::DeleteBlankLines),
+    ("indent-rigidly", Cmd::IndentRigidly),
+    ("indent-region", Cmd::IndentRegion),
+    ("kill-sentence", Cmd::KillSentence),
+    ("forward-sentence", Cmd::ForwardSentence),
+    ("backward-sentence", Cmd::BackwardSentence),
+    ("repeat", Cmd::Repeat),
 ];
 
 impl Cmd {
@@ -165,6 +198,16 @@ impl Cmd {
                 | Cmd::CompleteSymbol
                 | Cmd::SpellWord
                 | Cmd::SpellCheckBuffer
+                | Cmd::QueryReplace
+                | Cmd::ReplaceString
+                | Cmd::TransposeLines
+                | Cmd::JoinLine
+                | Cmd::FillParagraph
+                | Cmd::ZapToChar
+                | Cmd::DeleteBlankLines
+                | Cmd::IndentRigidly
+                | Cmd::IndentRegion
+                | Cmd::KillSentence
         )
     }
 }
@@ -199,6 +242,21 @@ struct Confirm {
 #[derive(Clone, Copy, Debug)]
 pub struct Overlay {
     pub scroll: usize,
+}
+
+/// An active `M-%` query-replace: the loop state while the user answers
+/// each match.  Matching is literal and case-insensitive; the replacement
+/// preserves the case of the match (Emacs `case-replace`).
+#[derive(Clone, Debug)]
+pub struct QueryReplaceState {
+    pub pattern: Vec<char>,
+    pub replacement: String,
+    /// The match currently being offered.
+    pub current: Option<Point>,
+    /// Matches already passed, most recent last (`^` walks back through it).
+    pub history: Vec<Point>,
+    /// Replacements performed so far.
+    pub count: usize,
 }
 
 struct ParenCache {
@@ -244,6 +302,8 @@ pub struct Editor {
     pub highlighter: Highlighter,
     pub minibuffer: Option<Minibuffer>,
     pub search: Option<SearchState>,
+    /// Active `M-%` query-replace loop.
+    pub query_replace: Option<QueryReplaceState>,
     pub kill_ring: KillRing,
     /// Last killed rectangle, as padded lines.  Shared across tabs like the
     /// kill ring, and separate from it so `C-y` can stay linear.
@@ -265,6 +325,28 @@ pub struct Editor {
     pub message: String,
     prefix: Option<Prefix>,
     meta_prefix: bool,
+    /// Numeric prefix argument set by `C-u` or `M-<digit>`.
+    arg: Option<i64>,
+    /// Whether plain digits currently extend the argument (set by `C-u`).
+    arg_collect: bool,
+    /// Whether a digit has already been collected into `arg`.
+    arg_saw_digit: bool,
+    /// Whether the argument was built from `M-<digit>` presses.
+    arg_meta: bool,
+    /// Keys of the command sequence currently being typed, for `C-x z`
+    /// (`repeat`).
+    key_seq: Vec<Key>,
+    /// The last completed key sequence, replayed by `repeat`.
+    last_seq: Option<Vec<Key>>,
+    /// True while `repeat` feeds a stored sequence back in.
+    replaying: bool,
+    /// `C-x z` is armed: the next plain `z` repeats the command again.
+    repeat_pending: bool,
+    /// Set by repeat itself so the replayed keys are not recorded.
+    no_record: bool,
+    /// The echo area shows a trailing `-` when `C-u` is involved, as Emacs
+    /// does.
+    arg_dash: bool,
     pub should_quit: bool,
     pub exit_code: i32,
     pub history: Vec<String>,
@@ -359,6 +441,7 @@ impl Editor {
             highlighter: Highlighter::new(mode, version),
             minibuffer: None,
             search: None,
+            query_replace: None,
             kill_ring: KillRing::default(),
             rectangle_kill: Vec::new(),
             editor_completion: None,
@@ -386,6 +469,16 @@ impl Editor {
             message: String::new(),
             prefix: None,
             meta_prefix: false,
+            arg: None,
+            arg_collect: false,
+            arg_saw_digit: false,
+            arg_meta: false,
+            arg_dash: false,
+            key_seq: Vec::new(),
+            last_seq: None,
+            replaying: false,
+            repeat_pending: false,
+            no_record: false,
             should_quit: false,
             exit_code: 0,
             history: Vec::new(),
@@ -522,6 +615,7 @@ impl Editor {
             self.active_buffer = target_buffer;
             self.load_buffer_state(self.active_buffer);
             self.search = None;
+            self.query_replace = None;
             self.editor_completion = None;
             self.view = self.windows.active_window().view;
             self.buffer.point = self.view.point;
@@ -599,6 +693,7 @@ impl Editor {
         self.view = self.windows.active_window().view;
         self.buffer.point = self.view.point;
         self.search = None;
+        self.query_replace = None;
         self.editor_completion = None;
         self.word_cache = None;
         self.paren_cache = None;
@@ -738,6 +833,7 @@ impl Editor {
         self.load_buffer_state(self.active_buffer);
         self.editor_completion = None;
         self.search = None;
+        self.query_replace = None;
         self.minibuffer = None;
         self.confirm = None;
         self.prefix = None;
@@ -842,6 +938,7 @@ impl Editor {
         self.load_buffer_state(index);
         self.editor_completion = None;
         self.search = None;
+        self.query_replace = None;
         self.view = self.windows.active_window().view;
         self.view.point = self.buffer.point;
         self.view.clamp(&self.buffer);
@@ -895,6 +992,7 @@ impl Editor {
         self.load_buffer_state(buffer_index);
         self.editor_completion = None;
         self.search = None;
+        self.query_replace = None;
         self.view = self.windows.active_window().view;
         self.view.point = self.buffer.point;
         self.view.clamp(&self.buffer);
@@ -935,6 +1033,12 @@ impl Editor {
             self.buffer.end_command(None);
             return;
         }
+        if self.query_replace.is_some() {
+            self.buffer.begin_command();
+            self.handle_query_replace(key);
+            self.buffer.end_command(None);
+            return;
+        }
         if self.search.is_some() {
             if self.is_search_key(&key) {
                 self.buffer.begin_command();
@@ -956,12 +1060,111 @@ impl Editor {
         };
         self.buffer.begin_command();
         self.handle_normal(key);
+        self.finish_arg(key);
         if (self.settings.editor_completion || self.editor_completion.is_some())
             && (self_insert || backspace)
         {
             self.update_editor_completion(false);
         }
         self.buffer.end_command(coalesce);
+    }
+
+    // ------------------------------------------------- numeric arguments
+
+    /// `C-u`: set the universal argument. Repeated presses multiply it
+    /// (`C-u C-u` is 16); digits typed afterwards replace it.
+    fn universal_argument(&mut self) {
+        self.arg = Some(self.arg.unwrap_or(1) * 4);
+        self.arg_collect = true;
+        self.arg_saw_digit = false;
+        self.arg_meta = false;
+        self.arg_dash = true;
+        self.show_arg();
+    }
+
+    /// `M-<digit>`: start or extend a numeric argument from digits alone.
+    fn meta_digit(&mut self, digit: i64) {
+        if self.arg_meta {
+            self.arg = Some(self.arg.unwrap_or(0) * 10 + digit);
+        } else {
+            self.arg = Some(digit);
+            self.arg_meta = true;
+            self.arg_collect = false;
+            self.arg_saw_digit = false;
+        }
+        self.arg_dash = false;
+        self.show_arg();
+    }
+
+    /// A plain digit typed after `C-u`: the first digit replaces the
+    /// universal argument's 4, further digits accumulate (`C-u 1 2` is 12).
+    fn append_digit(&mut self, digit: i64) {
+        self.arg = Some(if self.arg_saw_digit {
+            self.arg.unwrap_or(0) * 10 + digit
+        } else {
+            digit
+        });
+        self.arg_saw_digit = true;
+        self.show_arg();
+    }
+
+    fn show_arg(&mut self) {
+        self.message = format!(
+            "{}{}",
+            self.arg.unwrap_or(0),
+            if self.arg_dash { "-" } else { "" }
+        );
+    }
+
+    /// Take the numeric argument and reset the argument state.
+    fn take_arg(&mut self) -> Option<i64> {
+        let arg = self.arg;
+        self.clear_arg();
+        arg
+    }
+
+    fn clear_arg(&mut self) {
+        self.arg = None;
+        self.arg_collect = false;
+        self.arg_saw_digit = false;
+        self.arg_meta = false;
+        self.arg_dash = false;
+    }
+
+    /// How many times the current command should run, from `C-u`/`M-<digit>`.
+    fn arg_count(&mut self) -> usize {
+        self.take_arg().map(|n| n.max(1) as usize).unwrap_or(1)
+    }
+
+    /// A numeric argument belongs to the command that follows it. Keys that
+    /// build the argument, and keys that only start a prefix sequence, keep
+    /// it for that command.
+    fn finish_arg(&mut self, key: Key) {
+        let plain_digit =
+            !key.ctrl && !key.alt && matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit());
+        let builds_arg = (key.ctrl && !key.alt && key.code == KeyCode::Char('u'))
+            || (key.alt && matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit()))
+            || (plain_digit && self.arg_collect);
+        if builds_arg {
+            return;
+        }
+        if self.prefix.is_some() || self.meta_prefix {
+            return;
+        }
+        self.clear_arg();
+    }
+
+    /// `C-SPC` and `M-x set-mark-command`: set the mark, or pop the mark
+    /// ring when a numeric argument is pending.
+    fn set_mark_or_pop(&mut self) {
+        if self.arg.take().is_some() {
+            if self.buffer.pop_mark().is_none() {
+                self.message = "Mark ring is empty".into();
+            }
+        } else {
+            self.buffer.set_mark();
+            self.message = "Mark set".into();
+        }
     }
 
     pub fn handle_paste(&mut self, text: &str) {
@@ -1603,8 +1806,25 @@ impl Editor {
             }
             key.alt = true;
         }
+
+        // `C-x z` arms a repeat: the next plain `z` runs the command again,
+        // and any other key cancels it.  Keys fed back by the replay itself
+        // must not re-trigger it.
+        if self.repeat_pending && !self.replaying {
+            if key.code == KeyCode::Char('z') && !key.ctrl && !key.alt {
+                self.no_record = true;
+                self.repeat_command();
+                return;
+            }
+            self.repeat_pending = false;
+        }
+
         if let Some(prefix) = self.prefix.take() {
+            if !self.replaying {
+                self.key_seq.push(key);
+            }
             self.handle_prefix(prefix, key);
+            self.finish_key_sequence(key);
             return;
         }
 
@@ -1618,7 +1838,25 @@ impl Editor {
             }
         }
 
+        // Digits typed after `C-u` build the numeric argument instead of
+        // inserting themselves.
+        if self.arg_collect && !key.ctrl && !key.alt {
+            if let KeyCode::Char(c) = key.code {
+                if let Some(digit) = c.to_digit(10) {
+                    if !self.replaying {
+                        self.key_seq.push(key);
+                    }
+                    self.append_digit(i64::from(digit));
+                    return;
+                }
+            }
+        }
+
+        if !self.replaying {
+            self.key_seq.push(key);
+        }
         match key.code {
+            KeyCode::Char(c) if key.ctrl && key.alt => self.handle_ctrl_alt(c),
             KeyCode::Char(c) if key.ctrl => self.handle_ctrl(c),
             KeyCode::Char(c) if key.alt => self.handle_alt(c),
             KeyCode::Char(c) => {
@@ -1635,7 +1873,8 @@ impl Editor {
             KeyCode::Tab => self.indent(),
             KeyCode::BackTab => self.unindent(),
             KeyCode::Backspace if key.alt => {
-                self.buffer.kill_word_backward(&mut self.kill_ring);
+                let n = self.arg_count();
+                self.buffer.kill_words_backward(n, &mut self.kill_ring);
             }
             KeyCode::Backspace => {
                 if !self.delete_active_region() && !self.auto_pair_backspace() {
@@ -1667,6 +1906,59 @@ impl Editor {
                 self.message = format!("{} is unbound", key.display());
             }
         }
+        self.finish_key_sequence(key);
+    }
+
+    /// Complete the `C-x z` repeat bookkeeping for one dispatched key: seal
+    /// the recorded sequence, or drop it when the key cancels, repeats, or
+    /// only continues a prefix.
+    fn finish_key_sequence(&mut self, key: Key) {
+        if self.no_record {
+            self.key_seq.clear();
+            self.no_record = false;
+            return;
+        }
+        if key.ctrl && matches!(key.code, KeyCode::Char('g')) {
+            self.key_seq.clear();
+            self.repeat_pending = false;
+            return;
+        }
+        if self.replaying || self.prefix.is_some() || self.key_seq.is_empty() {
+            return;
+        }
+        // Numeric-argument keys extend the sequence instead of completing it,
+        // so `C-u 3 C-n` is replayed with its count.
+        if key.ctrl && !key.alt && key.code == KeyCode::Char('u') {
+            return;
+        }
+        if key.alt && matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit()) {
+            return;
+        }
+        // A lone `M-x` only opens the prompt; the command it ends up running
+        // is recorded by `run_mx`, so keep the previous sequence until then.
+        if self.key_seq.len() == 1
+            && self.key_seq[0].alt
+            && matches!(self.key_seq[0].code, KeyCode::Char('x'))
+        {
+            self.key_seq.clear();
+            return;
+        }
+        self.last_seq = Some(std::mem::take(&mut self.key_seq));
+    }
+
+    /// `C-x z`: replay the last recorded command sequence.  A following `z`
+    /// repeats it again, as in Emacs.
+    fn repeat_command(&mut self) {
+        let Some(seq) = self.last_seq.clone() else {
+            self.message = "No previous command".into();
+            return;
+        };
+        self.repeat_pending = true;
+        self.replaying = true;
+        for key in seq {
+            self.handle_key(key);
+        }
+        self.replaying = false;
     }
 
     fn handle_ctrl(&mut self, c: char) {
@@ -1674,23 +1966,53 @@ impl Editor {
         match c.to_ascii_lowercase() {
             'a' => self.buffer.move_line_start(),
             'e' => self.buffer.move_line_end(),
-            'f' => self.buffer.move_right(),
-            'b' => self.buffer.move_left(),
-            'n' => self.buffer.move_vertical(1),
-            'p' => self.buffer.move_vertical(-1),
-            'v' => self.page(1),
+            'f' => {
+                let n = self.arg_count();
+                for _ in 0..n {
+                    self.buffer.move_right();
+                }
+            }
+            'b' => {
+                let n = self.arg_count();
+                for _ in 0..n {
+                    self.buffer.move_left();
+                }
+            }
+            'n' => {
+                let n = self.arg_count();
+                self.buffer.move_vertical(n as isize);
+            }
+            'p' => {
+                let n = self.arg_count();
+                self.buffer.move_vertical(-(n as isize));
+            }
+            'v' => match self.take_arg() {
+                Some(n) => self.buffer.move_vertical(n.max(1) as isize),
+                None => self.page(1),
+            },
             'd' => {
                 if !self.delete_active_region() {
-                    self.buffer.delete_forward();
+                    let n = self.arg_count();
+                    for _ in 0..n {
+                        if !self.buffer.delete_forward() {
+                            break;
+                        }
+                    }
                 }
             }
             'h' => {
                 if !self.delete_active_region() {
-                    self.buffer.delete_backward();
+                    let n = self.arg_count();
+                    for _ in 0..n {
+                        if !self.buffer.delete_backward() {
+                            break;
+                        }
+                    }
                 }
             }
             'k' => {
-                self.buffer.kill_line(&mut self.kill_ring);
+                let n = self.arg_count();
+                self.buffer.kill_lines(n, &mut self.kill_ring);
             }
             'y' => self.yank(),
             'w' => self.kill_region(),
@@ -1708,7 +2030,10 @@ impl Editor {
                 self.buffer.transpose_chars();
             }
             'o' => {
-                self.buffer.open_line();
+                let n = self.arg_count();
+                for _ in 0..n {
+                    self.buffer.open_line();
+                }
             }
             'j' => {
                 self.buffer.newline(self.settings.auto_indent);
@@ -1724,10 +2049,8 @@ impl Editor {
             // crossterm reports the raw 0x1f byte (C-_ and C-/) as C-7,
             // so accept that spelling too.
             '/' | '_' | '7' => self.undo(),
-            ' ' | '@' => {
-                self.buffer.set_mark();
-                self.message = "Mark set".into();
-            }
+            'u' => self.universal_argument(),
+            ' ' | '@' => self.set_mark_or_pop(),
             _ => {
                 self.message = format!("C-{} is unbound", c);
             }
@@ -1735,11 +2058,26 @@ impl Editor {
     }
 
     fn handle_alt(&mut self, c: char) {
+        if c.is_ascii_digit() {
+            self.meta_digit(i64::from(c.to_digit(10).unwrap_or(0)));
+            return;
+        }
         match c.to_ascii_lowercase() {
-            'f' => self.buffer.forward_word(),
-            'b' => self.buffer.backward_word(),
+            'f' => {
+                let n = self.arg_count();
+                for _ in 0..n {
+                    self.buffer.forward_word();
+                }
+            }
+            'b' => {
+                let n = self.arg_count();
+                for _ in 0..n {
+                    self.buffer.backward_word();
+                }
+            }
             'd' => {
-                self.buffer.kill_word_forward(&mut self.kill_ring);
+                let n = self.arg_count();
+                self.buffer.kill_words_forward(n, &mut self.kill_ring);
             }
             'u' => {
                 self.buffer.transform_case(CaseOp::Upcase);
@@ -1752,7 +2090,10 @@ impl Editor {
             }
             '<' => self.buffer.move_buffer_start(),
             '>' => self.buffer.move_buffer_end(),
-            'v' => self.page(-1),
+            'v' => match self.take_arg() {
+                Some(n) => self.buffer.move_vertical(-(n.max(1) as isize)),
+                None => self.page(-1),
+            },
             'w' => self.copy_region(),
             'y' => {
                 if self.buffer.yank_pop(&mut self.kill_ring) {
@@ -1769,8 +2110,34 @@ impl Editor {
             'm' => self.buffer.back_to_indentation(),
             ';' => self.comment_dwim(),
             '$' => self.spell_word(),
+            't' => self.transpose_lines_cmd(),
+            '^' => self.join_line_cmd(),
+            'q' => self.fill_paragraph_cmd(),
+            'a' => self.backward_sentence_cmd(),
+            'e' => self.forward_sentence_cmd(),
+            'k' => self.kill_sentence_cmd(),
+            'h' => self.mark_paragraph_cmd(),
+            'z' => self.prompt_zap_to_char(),
+            '=' => self.count_words_cmd(),
+            '%' => self.prompt_query_replace(None),
+            '[' => self.backward_page_cmd(),
+            ']' => self.forward_page_cmd(),
             _ => {
                 self.message = format!("M-{} is unbound", c);
+            }
+        }
+    }
+
+    /// `C-M-<char>` commands.  Terminals deliver these as Ctrl+Alt or as
+    /// ESC followed by Ctrl.
+    fn handle_ctrl_alt(&mut self, c: char) {
+        let c = crate::key::normalize_control(c);
+        match c.to_ascii_lowercase() {
+            'o' => self.split_line_cmd(),
+            '\\' => self.indent_region_cmd(),
+            ' ' | '@' => self.mark_word_cmd(),
+            _ => {
+                self.message = format!("C-M-{} is unbound", c);
             }
         }
     }
@@ -1792,11 +2159,14 @@ impl Editor {
                     }
                 }
                 KeyCode::Char('u') if key.ctrl => self.undo(),
+                // `C-x u` is the classic Emacs undo binding.
+                KeyCode::Char('u') if !key.ctrl && !key.alt => self.undo(),
                 KeyCode::Char('r') if key.ctrl => self.redo(),
                 KeyCode::Char('h') if key.ctrl => {
                     self.buffer.mark_whole_buffer();
                     self.message = "Mark set".into();
                 }
+                KeyCode::Char('o') if key.ctrl => self.delete_blank_lines_cmd(),
                 KeyCode::Char(' ') if !key.ctrl && !key.alt => self.toggle_rectangle_mark(),
                 KeyCode::Char('r') if !key.ctrl && !key.alt => {
                     self.prefix = Some(Prefix::CxR);
@@ -1806,6 +2176,14 @@ impl Editor {
                     self.prefix = Some(Prefix::CxT);
                     self.message = "C-x t-".into();
                 }
+                KeyCode::Char('z') if !key.ctrl && !key.alt => {
+                    self.no_record = true;
+                    self.repeat_command();
+                }
+                KeyCode::Char('f') if !key.ctrl && !key.alt => self.prompt_set_fill_column(),
+                KeyCode::Char('[') if !key.ctrl && !key.alt => self.backward_page_cmd(),
+                KeyCode::Char(']') if !key.ctrl && !key.alt => self.forward_page_cmd(),
+                KeyCode::Tab if !key.ctrl && !key.alt => self.indent_rigidly_cmd(),
                 KeyCode::Char('2') if !key.ctrl && !key.alt => {
                     self.split_window(SplitDir::AboveBelow)
                 }
@@ -2086,6 +2464,237 @@ impl Editor {
         self.message = format!("Opened rectangle {}x{}", rect.width(), rect.height());
     }
 
+    // ------------------------------------------------- lines & sentences
+
+    fn transpose_lines_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        if !self.buffer.transpose_lines() {
+            self.message = "No previous line".into();
+        }
+    }
+
+    fn join_line_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        if !self.buffer.join_line() {
+            self.message = "Nothing to join".into();
+        }
+    }
+
+    fn split_line_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        self.buffer.split_line();
+    }
+
+    fn delete_blank_lines_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        self.buffer.delete_blank_lines();
+    }
+
+    fn indent_rigidly_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let delta = self
+            .take_arg()
+            .map(|arg| arg as isize)
+            .unwrap_or(self.settings.tab_width as isize);
+        let (start, end) = match self.buffer.region() {
+            Some((start, end)) => (start, end),
+            None => (self.buffer.point, self.buffer.point),
+        };
+        self.buffer.indent_rigidly(start, end, delta);
+    }
+
+    fn indent_region_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let (start, end) = match self.buffer.region() {
+            Some((start, end)) => (start, end),
+            None => (self.buffer.point, self.buffer.point),
+        };
+        self.buffer.indent_region(start, end);
+    }
+
+    fn mark_word_cmd(&mut self) {
+        if self.buffer.mark_word() {
+            self.message = "Mark set".into();
+        } else {
+            self.message = "No word to mark".into();
+        }
+    }
+
+    /// `M-q` (`fill-paragraph`): re-wrap the paragraph around point at
+    /// `fill_column`, keeping the paragraph's indentation.
+    fn fill_paragraph_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let fill_column = self.settings.fill_column;
+        if fill_column == 0 {
+            self.message = "Fill column is not set".into();
+            return;
+        }
+        let Some((first, last)) = self.buffer.paragraph_bounds(self.buffer.point) else {
+            self.message = "No paragraph to fill".into();
+            return;
+        };
+        let tab_width = self.settings.tab_width;
+        let indent: String = self.buffer.lines[first]
+            .iter()
+            .take_while(|c| **c == ' ' || **c == '\t')
+            .copied()
+            .collect();
+        let indent_width = display_width(&indent, tab_width);
+        let mut words: Vec<String> = Vec::new();
+        for row in first..=last {
+            let mut word = String::new();
+            for &c in &self.buffer.lines[row] {
+                if c == ' ' || c == '\t' {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                } else {
+                    word.push(c);
+                }
+            }
+            if !word.is_empty() {
+                words.push(word);
+            }
+        }
+        if words.is_empty() {
+            return;
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut current_width = 0;
+        for word in &words {
+            let width = display_width(word, tab_width);
+            if current.is_empty() {
+                current.push_str(word);
+                current_width = width;
+            } else if indent_width + current_width + 1 + width <= fill_column {
+                current.push(' ');
+                current.push_str(word);
+                current_width += 1 + width;
+            } else {
+                out.push(format!("{indent}{current}"));
+                current.clear();
+                current.push_str(word);
+                current_width = width;
+            }
+        }
+        if !current.is_empty() {
+            out.push(format!("{indent}{current}"));
+        }
+        let old: Vec<String> = self.buffer.lines[first..=last]
+            .iter()
+            .map(|line| line.iter().collect())
+            .collect();
+        if old == out {
+            return; // already filled
+        }
+        let point = self.buffer.point;
+        let start = Point::new(first, 0);
+        let end = Point::new(last, self.buffer.lines[last].len());
+        self.buffer.delete_range(start, end);
+        self.buffer.insert_text(&out.join("\n"));
+        let row = point.row.clamp(first, first + out.len() - 1);
+        let col = point.col.min(self.buffer.lines[row].len());
+        self.buffer.set_point(Point::new(row, col));
+    }
+
+    fn mark_paragraph_cmd(&mut self) {
+        if self.buffer.mark_paragraph() {
+            self.message = "Mark set".into();
+        } else {
+            self.message = "No paragraph to mark".into();
+        }
+    }
+
+    fn backward_sentence_cmd(&mut self) {
+        let count = self.take_arg().map(|a| a.max(1) as usize).unwrap_or(1);
+        for _ in 0..count {
+            let point = self.buffer.backward_sentence_point(self.buffer.point);
+            self.buffer.set_point(point);
+        }
+    }
+
+    fn forward_sentence_cmd(&mut self) {
+        let count = self.take_arg().map(|a| a.max(1) as usize).unwrap_or(1);
+        for _ in 0..count {
+            let point = self.buffer.forward_sentence_point(self.buffer.point);
+            self.buffer.set_point(point);
+        }
+    }
+
+    fn kill_sentence_cmd(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        if self.buffer.kill_sentence(&mut self.kill_ring).is_empty() {
+            self.message = "No sentence to kill".into();
+        } else {
+            self.message = "Killed sentence".into();
+        }
+    }
+
+    fn count_words_cmd(&mut self) {
+        let range = self.buffer.region();
+        let (lines, sentences, words, chars) = self.buffer.word_stats(range);
+        let label = if range.is_some() { "Region" } else { "Buffer" };
+        self.message = format!(
+            "{label} has {} line{}, {} sentence{}, {} word{}, and {} character{}",
+            lines,
+            plural_s(lines),
+            sentences,
+            plural_s(sentences),
+            words,
+            plural_s(words),
+            chars,
+            plural_s(chars),
+        );
+    }
+
+    fn prompt_zap_to_char(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        self.minibuffer = Some(Minibuffer::new("Zap to char: ", PromptKind::ZapToChar, ""));
+    }
+
+    fn prompt_set_fill_column(&mut self) {
+        let current = self.settings.fill_column;
+        self.minibuffer = Some(Minibuffer::new(
+            format!("Change fill-column from {current} to: "),
+            PromptKind::SetFillColumn,
+            &current.to_string(),
+        ));
+    }
+
+    /// `M-[` / `C-x [`: half a page back, as Emacs's page commands do.
+    fn backward_page_cmd(&mut self) {
+        let step = self.page_step();
+        self.buffer.move_vertical(-(step as isize));
+    }
+
+    fn forward_page_cmd(&mut self) {
+        let step = self.page_step();
+        self.buffer.move_vertical(step as isize);
+    }
+
+    fn page_step(&self) -> usize {
+        self.view.body_height().saturating_sub(1).max(2) / 2
+    }
+
     fn comment_dwim(&mut self) {
         if self.refuse_in_dired() {
             return;
@@ -2327,7 +2936,20 @@ impl Editor {
             }
             KeyCode::Char(c) if key.alt => !matches!(
                 c,
-                'f' | 'b' | 'a' | 'e' | '<' | '>' | 'v' | 'w' | 'g' | 'x' | 'm'
+                'f' | 'b'
+                    | 'a'
+                    | 'e'
+                    | '<'
+                    | '>'
+                    | 'v'
+                    | 'w'
+                    | 'g'
+                    | 'x'
+                    | 'm'
+                    | 'h'
+                    | '='
+                    | '['
+                    | ']'
             ),
             _ => false,
         }
@@ -2605,6 +3227,7 @@ impl Editor {
             dir,
             current: None,
             wrapped: false,
+            case: None,
         });
         self.message.clear();
     }
@@ -2612,8 +3235,10 @@ impl Editor {
     fn is_search_key(&self, key: &Key) -> bool {
         match key.code {
             KeyCode::Char(c) => {
+                let c = c.to_ascii_lowercase();
                 (!key.ctrl && !key.alt)
-                    || (key.ctrl && matches!(c.to_ascii_lowercase(), 's' | 'r' | 'g'))
+                    || (key.ctrl && matches!(c, 's' | 'r' | 'g' | 'w'))
+                    || (key.alt && matches!(c, 'c' | '%'))
             }
             KeyCode::Backspace | KeyCode::Enter | KeyCode::Esc => true,
             _ => false,
@@ -2637,6 +3262,55 @@ impl Editor {
                 'g' => {
                     self.search = Some(search);
                     self.abort_search();
+                }
+                'w' => {
+                    // `C-w`: append the word or character at point to the
+                    // query, lower-cased while the search folds case.  The
+                    // match start is where the search left point, so yank
+                    // from just after the matched text.
+                    let start = match search.current {
+                        Some(p) => Point::new(p.row, p.col + search.query.len()),
+                        None => self.buffer.point,
+                    };
+                    let line_len = self.buffer.lines[start.row].len();
+                    let start = Point::new(start.row, start.col.min(line_len));
+                    let line = &self.buffer.lines[start.row];
+                    let text =
+                        if start.col < line.len() && crate::buffer::is_word_char(line[start.col]) {
+                            let end = self.buffer.word_forward_point_from(start);
+                            self.buffer.text_between(start, end)
+                        } else if start.col < line.len() {
+                            line[start.col].to_string()
+                        } else {
+                            String::new()
+                        };
+                    let fold = search.fold();
+                    self.search = Some(search);
+                    if !text.is_empty() {
+                        let text = if fold { text.to_lowercase() } else { text };
+                        if let Some(s) = self.search.as_mut() {
+                            s.query.extend(text.chars());
+                        }
+                        self.update_search();
+                    }
+                }
+                _ => self.search = Some(search),
+            },
+            KeyCode::Char(c) if key.alt => match c.to_ascii_lowercase() {
+                'c' => {
+                    // `M-c`: toggle case sensitivity of the search.
+                    search.case = Some(!search.fold());
+                    self.search = Some(search);
+                    self.update_search();
+                }
+                '%' => {
+                    // `M-%`: start query-replace with the search string.
+                    let query = search.query_string();
+                    self.search = Some(search);
+                    if !query.is_empty() {
+                        self.finish_search(true);
+                        self.prompt_query_replace(Some(query));
+                    }
                 }
                 _ => self.search = Some(search),
             },
@@ -2673,7 +3347,7 @@ impl Editor {
             self.search = Some(search);
             return;
         }
-        let fold = !search.query.iter().any(|c| c.is_uppercase());
+        let fold = search.fold();
         let lines = &self.buffer.lines;
         let found = if search.dir > 0 {
             find_forward(lines, &search.query, search.origin, fold)
@@ -2710,7 +3384,7 @@ impl Editor {
             return;
         }
         search.dir = dir;
-        let fold = !search.query.iter().any(|c| c.is_uppercase());
+        let fold = search.fold();
         let start = match (search.current, dir) {
             (Some(cur), 1) => self.buffer.next_pos(cur).unwrap_or(Point::new(0, 0)),
             (Some(cur), _) => cur,
@@ -2763,6 +3437,261 @@ impl Editor {
         };
         self.buffer.set_point(search.origin);
         self.message = "Quit".into();
+    }
+
+    // ------------------------------------------------------ query replace
+
+    /// `M-%` / `M-x query-replace`: ask for the string to replace.  A
+    /// `Some(from)` starts directly at the replacement prompt, which is what
+    /// `M-%` during isearch does with the search string.
+    fn prompt_query_replace(&mut self, from: Option<String>) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let minibuffer = match from {
+            None => Minibuffer::new(
+                "Query replace: ",
+                PromptKind::QueryReplaceFrom { replace_all: false },
+                "",
+            ),
+            Some(from) => Minibuffer::new(
+                format!("Query replace {from} with: "),
+                PromptKind::QueryReplaceTo {
+                    from,
+                    replace_all: false,
+                },
+                "",
+            ),
+        };
+        self.minibuffer = Some(minibuffer);
+    }
+
+    /// `M-x replace-string`: the same prompts, but every match is replaced
+    /// without asking.
+    fn prompt_replace_string(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        self.minibuffer = Some(Minibuffer::new(
+            "Replace string: ",
+            PromptKind::QueryReplaceFrom { replace_all: true },
+            "",
+        ));
+    }
+
+    fn begin_query_replace(&mut self, from: String, to: String) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let pattern: Vec<char> = from.chars().collect();
+        let Some(cur) = find_forward(&self.buffer.lines, &pattern, self.buffer.point, true) else {
+            self.message = format!("No occurrence of {from}");
+            return;
+        };
+        self.buffer.set_point(cur);
+        self.message = format!("Query replacing {from} with {to}");
+        self.query_replace = Some(QueryReplaceState {
+            pattern,
+            replacement: to,
+            current: Some(cur),
+            history: Vec::new(),
+            count: 0,
+        });
+    }
+
+    /// `M-x replace-string` loop: replace every match from point to the end
+    /// of the buffer, as Emacs does (no wrap-around).
+    fn replace_all_occurrences(&mut self, from: &str, to: &str) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let pattern: Vec<char> = from.chars().collect();
+        let mut count = 0;
+        let mut from_point = self.buffer.point;
+        while let Some(found) = find_forward(&self.buffer.lines, &pattern, from_point, true) {
+            let end = Point::new(found.row, found.col + pattern.len());
+            let matched = self.buffer.text_between(found, end);
+            let replacement = case_preserve(&matched, to);
+            self.buffer.replace_range(found, end, &replacement);
+            count += 1;
+            from_point = Point::new(found.row, found.col + replacement.chars().count());
+        }
+        self.message = if count > 0 {
+            occurrences_message(count)
+        } else {
+            format!("No occurrence of {from}")
+        };
+    }
+
+    fn handle_query_replace(&mut self, key: Key) {
+        match key.code {
+            KeyCode::Char(c) if !key.ctrl && !key.alt => match c {
+                ' ' | 'y' | 'Y' | ',' => self.qr_replace(),
+                'n' | 'N' => self.qr_skip(),
+                '.' => self.qr_replace_and_exit(),
+                '!' => self.qr_replace_all(),
+                '^' => self.qr_backup(),
+                'q' => self.qr_exit(None),
+                '?' => self.qr_help(),
+                // Emacs exits and rereads the key; exit and run it instead.
+                _ => {
+                    self.qr_exit(None);
+                    self.handle_normal(key);
+                }
+            },
+            KeyCode::Backspace | KeyCode::Delete => self.qr_skip(),
+            KeyCode::Enter => self.qr_exit(None),
+            KeyCode::Esc => self.qr_exit(Some("Quit")),
+            KeyCode::Char(c) if key.ctrl => match c.to_ascii_lowercase() {
+                'g' => self.qr_exit(Some("Quit")),
+                'l' => {
+                    self.view.recenter(&self.buffer);
+                    self.needs_redraw = true;
+                }
+                'h' => self.qr_help(),
+                _ => {
+                    self.qr_exit(None);
+                    self.handle_normal(key);
+                }
+            },
+            KeyCode::F(1) => self.qr_help(),
+            _ => {
+                self.qr_exit(None);
+                self.handle_normal(key);
+            }
+        }
+    }
+
+    fn qr_replace(&mut self) {
+        let Some(mut qr) = self.query_replace.take() else {
+            return;
+        };
+        let Some(cur) = qr.current else {
+            self.query_replace = Some(qr);
+            return;
+        };
+        let end = Point::new(cur.row, cur.col + qr.pattern.len());
+        let matched = self.buffer.text_between(cur, end);
+        let replacement = case_preserve(&matched, &qr.replacement);
+        self.buffer.replace_range(cur, end, &replacement);
+        qr.count += 1;
+        qr.history.push(cur);
+        let after = Point::new(cur.row, cur.col + replacement.chars().count());
+        self.buffer.set_point(after);
+        let next = find_forward(&self.buffer.lines, &qr.pattern, after, true);
+        match next {
+            Some(p) => {
+                qr.current = Some(p);
+                self.buffer.set_point(p);
+                self.query_replace = Some(qr);
+            }
+            None => {
+                self.query_replace = None;
+                self.message = if qr.count > 0 {
+                    occurrences_message(qr.count)
+                } else {
+                    String::new()
+                };
+            }
+        }
+    }
+
+    fn qr_skip(&mut self) {
+        let Some(mut qr) = self.query_replace.take() else {
+            return;
+        };
+        let Some(cur) = qr.current else {
+            self.query_replace = Some(qr);
+            return;
+        };
+        qr.history.push(cur);
+        let from = Point::new(cur.row, cur.col + qr.pattern.len());
+        let next = find_forward(&self.buffer.lines, &qr.pattern, from, true);
+        match next {
+            Some(p) => {
+                qr.current = Some(p);
+                self.buffer.set_point(p);
+                self.query_replace = Some(qr);
+            }
+            None => {
+                self.query_replace = None;
+                self.message = if qr.count > 0 {
+                    occurrences_message(qr.count)
+                } else {
+                    String::new()
+                };
+            }
+        }
+    }
+
+    fn qr_replace_and_exit(&mut self) {
+        let Some(mut qr) = self.query_replace.take() else {
+            return;
+        };
+        if let Some(cur) = qr.current {
+            let end = Point::new(cur.row, cur.col + qr.pattern.len());
+            let matched = self.buffer.text_between(cur, end);
+            let replacement = case_preserve(&matched, &qr.replacement);
+            self.buffer.replace_range(cur, end, &replacement);
+            qr.count += 1;
+        }
+        self.query_replace = None;
+        if qr.count > 0 {
+            self.message = occurrences_message(qr.count);
+        }
+    }
+
+    /// `!`: replace every remaining match.  Each replacement is its own undo
+    /// group, so `C-/` steps back through them like in Emacs.
+    fn qr_replace_all(&mut self) {
+        let Some(mut qr) = self.query_replace.take() else {
+            return;
+        };
+        while let Some(cur) = qr.current {
+            let end = Point::new(cur.row, cur.col + qr.pattern.len());
+            let matched = self.buffer.text_between(cur, end);
+            let replacement = case_preserve(&matched, &qr.replacement);
+            self.buffer.replace_range(cur, end, &replacement);
+            qr.count += 1;
+            self.buffer.end_command(None);
+            self.buffer.begin_command();
+            let after = Point::new(cur.row, cur.col + replacement.chars().count());
+            self.buffer.set_point(after);
+            qr.current = find_forward(&self.buffer.lines, &qr.pattern, after, true);
+        }
+        self.query_replace = None;
+        self.message = occurrences_message(qr.count);
+    }
+
+    /// `^`: offer the previous match again.
+    fn qr_backup(&mut self) {
+        let Some(mut qr) = self.query_replace.take() else {
+            return;
+        };
+        match qr.history.pop() {
+            Some(p) => {
+                qr.current = Some(p);
+                self.buffer.set_point(p);
+                self.query_replace = Some(qr);
+            }
+            None => {
+                self.query_replace = Some(qr);
+                self.message = "No previous occurrence".into();
+            }
+        }
+    }
+
+    fn qr_help(&mut self) {
+        self.message =
+            "SPC/y replace  n/DEL skip  . replace and quit  ! replace all  ^ back  q quit".into();
+    }
+
+    fn qr_exit(&mut self, message: Option<&str>) {
+        self.query_replace = None;
+        self.message.clear();
+        if let Some(message) = message {
+            self.message = message.to_string();
+        }
     }
 
     // ---------------------------------------------------------- minibuffer
@@ -3068,6 +3997,56 @@ impl Editor {
             PromptKind::RectangleString => {
                 self.insert_string_rectangle(&text);
             }
+            PromptKind::QueryReplaceFrom { replace_all } => {
+                if text.is_empty() {
+                    self.message = "Quit".into();
+                    return;
+                }
+                let prompt = if replace_all {
+                    format!("Replace string {text} with: ")
+                } else {
+                    format!("Query replace {text} with: ")
+                };
+                self.minibuffer = Some(Minibuffer::new(
+                    prompt,
+                    PromptKind::QueryReplaceTo {
+                        from: text,
+                        replace_all,
+                    },
+                    "",
+                ));
+            }
+            PromptKind::QueryReplaceTo { from, replace_all } => {
+                if replace_all {
+                    self.replace_all_occurrences(&from, &text);
+                } else {
+                    self.begin_query_replace(from, text);
+                }
+            }
+            PromptKind::ZapToChar => {
+                if text.is_empty() {
+                    self.message = "Quit".into();
+                    return;
+                }
+                let c = text.chars().next().unwrap();
+                let n = self.take_arg().map(|a| a.max(1) as usize).unwrap_or(1);
+                // Emacs: a lower-case char matches case-insensitively, an
+                // upper-case one is matched exactly.
+                let fold = !c.is_uppercase();
+                if !self.buffer.zap_to_char(c, fold, n, &mut self.kill_ring) {
+                    self.message = format!("Character {c} not found");
+                }
+            }
+            PromptKind::SetFillColumn => match trimmed.parse::<usize>() {
+                Ok(n) => {
+                    let old = self.settings.fill_column;
+                    self.settings.fill_column = n;
+                    self.message = format!("Fill column set to {n} (was {old})");
+                }
+                Err(_) => {
+                    self.message = "Fill column must be a number".into();
+                }
+            },
         }
     }
 
@@ -3087,7 +4066,11 @@ impl Editor {
             PromptKind::FindFile | PromptKind::WriteFile { .. } => self.complete_path(true),
             PromptKind::GotoLine
             | PromptKind::SpellReplace { .. }
-            | PromptKind::RectangleString => {}
+            | PromptKind::RectangleString
+            | PromptKind::QueryReplaceFrom { .. }
+            | PromptKind::QueryReplaceTo { .. }
+            | PromptKind::ZapToChar
+            | PromptKind::SetFillColumn => {}
         }
     }
 
@@ -3102,7 +4085,11 @@ impl Editor {
             PromptKind::FindFile | PromptKind::WriteFile { .. } => self.complete_path(false),
             PromptKind::GotoLine
             | PromptKind::SpellReplace { .. }
-            | PromptKind::RectangleString => {}
+            | PromptKind::RectangleString
+            | PromptKind::QueryReplaceFrom { .. }
+            | PromptKind::QueryReplaceTo { .. }
+            | PromptKind::ZapToChar
+            | PromptKind::SetFillColumn => {}
         }
     }
 
@@ -3546,7 +4533,18 @@ impl Editor {
             }
         };
         match command {
-            Some(command) => self.run_command(command),
+            Some(command) => {
+                // Record the invocation so `C-x z` can repeat it by typing
+                // the same M-x sequence again.  `repeat` itself must keep
+                // the previous sequence, or it would replay its own call.
+                if command != Cmd::Repeat {
+                    let mut seq = vec![Key::alt('x')];
+                    seq.extend(name.chars().map(Key::ch));
+                    seq.push(Key::code(KeyCode::Enter));
+                    self.last_seq = Some(seq);
+                }
+                self.run_command(command);
+            }
             None => self.message = format!("No matching command: {name}"),
         }
     }
@@ -3655,10 +4653,7 @@ impl Editor {
             Cmd::SpellCheckBuffer => {
                 self.spell_check_buffer();
             }
-            Cmd::SetMark => {
-                self.buffer.set_mark();
-                self.message = "Mark set".into();
-            }
+            Cmd::SetMark => self.set_mark_or_pop(),
             Cmd::KillRegion => self.kill_region(),
             Cmd::CopyRegion => self.copy_region(),
             Cmd::DeleteRegion => {
@@ -3708,6 +4703,22 @@ impl Editor {
             Cmd::OtherWindow => self.other_window(),
             Cmd::DeleteWindow => self.delete_window(),
             Cmd::DeleteOtherWindows => self.delete_other_windows(),
+            Cmd::QueryReplace => self.prompt_query_replace(None),
+            Cmd::ReplaceString => self.prompt_replace_string(),
+            Cmd::TransposeLines => self.transpose_lines_cmd(),
+            Cmd::JoinLine => self.join_line_cmd(),
+            Cmd::FillParagraph => self.fill_paragraph_cmd(),
+            Cmd::MarkParagraph => self.mark_paragraph_cmd(),
+            Cmd::ZapToChar => self.prompt_zap_to_char(),
+            Cmd::CountWords => self.count_words_cmd(),
+            Cmd::SetFillColumn => self.prompt_set_fill_column(),
+            Cmd::DeleteBlankLines => self.delete_blank_lines_cmd(),
+            Cmd::IndentRigidly => self.indent_rigidly_cmd(),
+            Cmd::IndentRegion => self.indent_region_cmd(),
+            Cmd::KillSentence => self.kill_sentence_cmd(),
+            Cmd::ForwardSentence => self.forward_sentence_cmd(),
+            Cmd::BackwardSentence => self.backward_sentence_cmd(),
+            Cmd::Repeat => self.repeat_command(),
         }
     }
 
@@ -3856,6 +4867,65 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
+/// Emacs `case-replace`: keep the case style of the matched text.  An
+/// all-uppercase match gets an uppercase replacement, a capitalised match a
+/// capitalised one; anything else is used as typed.
+fn case_preserve(matched: &str, replacement: &str) -> String {
+    let mut chars: Vec<char> = replacement.chars().collect();
+    let matched: Vec<char> = matched.chars().collect();
+    let Some(&first) = matched.first() else {
+        return replacement.to_string();
+    };
+    if !first.is_uppercase() {
+        return replacement.to_string();
+    }
+    let letters: Vec<char> = matched
+        .iter()
+        .filter(|c| c.is_alphabetic())
+        .copied()
+        .collect();
+    let all_upper = !letters.is_empty() && letters.iter().all(|c| c.is_uppercase());
+    if all_upper {
+        for c in chars.iter_mut() {
+            if c.is_lowercase() {
+                *c = c.to_uppercase().next().unwrap_or(*c);
+            }
+        }
+    } else if let Some(c) = chars.first_mut() {
+        if c.is_lowercase() {
+            *c = c.to_uppercase().next().unwrap_or(*c);
+        }
+    }
+    chars.into_iter().collect()
+}
+
+fn occurrences_message(count: usize) -> String {
+    format!(
+        "Replaced {count} occurrence{}",
+        if count == 1 { "" } else { "s" }
+    )
+}
+
+/// Display width of `s`, expanding tabs at `tab_width` like the renderer.
+fn display_width(s: &str, tab_width: usize) -> usize {
+    let mut width = 0;
+    let mut col = 0;
+    for c in s.chars() {
+        let w = char_width(c, col, tab_width);
+        col += w;
+        width += w;
+    }
+    width
+}
+
+fn plural_s(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
 fn common_prefix(items: &[String]) -> String {
     let Some(first) = items.first() else {
         return String::new();
@@ -3956,6 +5026,161 @@ mod tests {
         let candidates = &mb.completion.as_ref().unwrap().candidates;
         assert!(candidates.iter().any(|name| name == "save-buffer"));
         assert!(mb.hint.contains("commands"));
+    }
+
+    #[test]
+    fn c_u_sets_a_numeric_argument() {
+        let mut ed = editor("a\nb\nc\nd\ne");
+        ed.handle_key(Key::ctrl('u'));
+        assert_eq!(ed.message, "4-");
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 4);
+    }
+
+    #[test]
+    fn c_u_c_u_is_sixteen() {
+        let mut ed = editor(&"x\n".repeat(20));
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl('u'));
+        assert_eq!(ed.message, "16-");
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 16);
+    }
+
+    #[test]
+    fn digits_after_c_u_replace_and_accumulate() {
+        let mut ed = editor(&"l\n".repeat(13));
+        ed.handle_key(Key::ctrl('u'));
+        for c in "12".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        assert_eq!(ed.message, "12-");
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 12);
+    }
+
+    #[test]
+    fn m_digit_sets_a_numeric_argument() {
+        let mut ed = editor("abcdef");
+        ed.handle_key(Key::alt('3'));
+        assert_eq!(ed.message, "3");
+        ed.handle_key(Key::ctrl('f'));
+        assert_eq!(ed.buffer.point.col, 3);
+    }
+
+    #[test]
+    fn m_digits_accumulate() {
+        let mut ed = editor("abcdefghij");
+        ed.handle_key(Key::alt('1'));
+        ed.handle_key(Key::alt('2'));
+        assert_eq!(ed.message, "12");
+        ed.handle_key(Key::ctrl('f'));
+        assert_eq!(ed.buffer.point, Point::new(0, 10), "clamped at EOL");
+    }
+
+    #[test]
+    fn plain_digits_still_insert() {
+        let mut ed = editor("");
+        ed.handle_key(Key::ch('5'));
+        assert_eq!(ed.buffer.text(), "5");
+        assert_eq!(ed.arg, None);
+    }
+
+    #[test]
+    fn the_argument_is_consumed_by_one_command() {
+        let mut ed = editor("a\nb\nc\nd\ne\nf\ng\nh");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl('n'));
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 5, "the second C-n moves one line");
+    }
+
+    #[test]
+    fn c_g_clears_a_pending_argument() {
+        let mut ed = editor("a\nb\nc\nd\ne");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl('g'));
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 1);
+    }
+
+    #[test]
+    fn the_argument_survives_prefix_keys() {
+        let mut ed = editor("a\nb\nc\nd\ne");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('x')); // C-x C-x consumes it
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 1);
+    }
+
+    #[test]
+    fn c_u_k_kills_several_lines() {
+        let mut ed = editor("aaa\nbbb\nccc\nddd");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ch('3'));
+        ed.handle_key(Key::ctrl('k'));
+        assert_eq!(ed.buffer.text(), "ddd");
+        assert_eq!(ed.kill_ring.current(), Some("aaa\nbbb\nccc\n"));
+    }
+
+    #[test]
+    fn c_u_d_deletes_characters() {
+        let mut ed = editor("abcdef");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ch('2'));
+        ed.handle_key(Key::ctrl('d'));
+        assert_eq!(ed.buffer.text(), "cdef");
+    }
+
+    #[test]
+    fn c_u_o_opens_several_lines() {
+        let mut ed = editor("abc");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ch('2'));
+        ed.handle_key(Key::ctrl('o'));
+        assert_eq!(ed.buffer.text(), "\n\nabc");
+    }
+
+    #[test]
+    fn c_u_m_f_moves_several_words() {
+        let mut ed = editor("one two three");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ch('2'));
+        ed.handle_key(Key::alt('f'));
+        assert_eq!(ed.buffer.point, Point::new(0, 7));
+    }
+
+    #[test]
+    fn c_u_m_d_kills_several_words() {
+        let mut ed = editor("one two three");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ch('2'));
+        ed.handle_key(Key::alt('d'));
+        // Matches pressing M-d twice: point stays at the start of the kill
+        // and each kill absorbs the whitespace before the next word.
+        assert_eq!(ed.buffer.text(), " three");
+        assert_eq!(ed.kill_ring.current(), Some("one two"));
+    }
+
+    #[test]
+    fn c_u_c_spc_pops_the_mark() {
+        let mut ed = editor("aaa\nbbb\nccc");
+        ed.handle_key(Key::ctrl(' '));
+        ed.handle_key(Key::ctrl('n'));
+        ed.handle_key(Key::ctrl('n'));
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl(' '));
+        assert_eq!(ed.buffer.point, Point::new(0, 0));
+    }
+
+    #[test]
+    fn c_u_c_spc_with_an_empty_ring_reports_it() {
+        let mut ed = editor("abc");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl(' '));
+        assert_eq!(ed.buffer.point, Point::new(0, 0));
+        assert_eq!(ed.message, "Mark ring is empty");
     }
 
     #[test]
@@ -5997,5 +7222,399 @@ mod tests {
         ed.run_mx("toggle-truncate-lines");
         assert!(ed.settings.truncate_lines);
         assert!(ed.view.truncate_lines);
+    }
+
+    // ---------------------------------------- lines, sentences, paragraphs
+
+    fn type_chars(ed: &mut Editor, text: &str) {
+        for c in text.chars() {
+            ed.handle_key(Key::ch(c));
+        }
+    }
+
+    fn type_into_prompt(ed: &mut Editor, text: &str) {
+        type_chars(ed, text);
+        ed.handle_key(Key::code(KeyCode::Enter));
+    }
+
+    #[test]
+    fn m_t_transposes_lines() {
+        let mut ed = editor("one\ntwo\n");
+        ed.buffer.set_point(Point::new(1, 0));
+        ed.handle_key(Key::alt('t'));
+        assert_eq!(ed.buffer_text(), "two\none\n");
+    }
+
+    #[test]
+    fn m_caret_joins_with_previous_line() {
+        let mut ed = editor("aaa\n  bbb");
+        ed.buffer.set_point(Point::new(1, 2));
+        ed.handle_key(Key::alt('^'));
+        assert_eq!(ed.buffer_text(), "aaa bbb");
+    }
+
+    #[test]
+    fn c_m_o_splits_the_line() {
+        let mut ed = editor("foo bar");
+        ed.buffer.set_point(Point::new(0, 4));
+        ed.handle_key(Key::meta_ctrl('o'));
+        assert_eq!(ed.buffer_text(), "foo \n    bar");
+    }
+
+    #[test]
+    fn m_q_refills_the_paragraph() {
+        let mut ed = editor("the quick brown fox\njumps over the lazy dog\n\nnext");
+        ed.settings.fill_column = 20;
+        ed.buffer.set_point(Point::new(0, 0));
+        ed.handle_key(Key::alt('q'));
+        assert_eq!(
+            ed.buffer_text(),
+            "the quick brown fox\njumps over the lazy\ndog\n\nnext"
+        );
+    }
+
+    #[test]
+    fn m_h_marks_the_paragraph() {
+        let mut ed = editor("one\n\ntwo\nthree\n");
+        ed.buffer.set_point(Point::new(2, 0));
+        ed.handle_key(Key::alt('h'));
+        assert_eq!(ed.message, "Mark set");
+        assert_eq!(ed.buffer.point, Point::new(2, 0));
+        assert_eq!(ed.buffer.mark, Some(Point::new(3, 5)));
+    }
+
+    #[test]
+    fn sentence_movement() {
+        let mut ed = editor("One two. Three four!");
+        ed.handle_key(Key::alt('e'));
+        assert_eq!(ed.buffer.point, Point::new(0, 9));
+        ed.handle_key(Key::alt('a'));
+        assert_eq!(ed.buffer.point, Point::new(0, 0));
+    }
+
+    #[test]
+    fn m_k_kills_the_sentence() {
+        let mut ed = editor("Kill this. Keep that.");
+        ed.handle_key(Key::alt('k'));
+        assert_eq!(ed.buffer_text(), "Keep that.");
+        assert_eq!(ed.kill_ring.current(), Some("Kill this. "));
+        assert_eq!(ed.message, "Killed sentence");
+    }
+
+    #[test]
+    fn m_equals_reports_word_counts() {
+        let mut ed = editor("one two three\n");
+        ed.handle_key(Key::alt('='));
+        assert!(ed.message.starts_with("Buffer has"), "{}", ed.message);
+        assert!(ed.message.contains("3 words"), "{}", ed.message);
+    }
+
+    #[test]
+    fn m_z_prompts_and_zaps_to_char() {
+        let mut ed = editor("say hello world");
+        ed.buffer.set_point(Point::new(0, 0));
+        ed.handle_key(Key::alt('z'));
+        assert_eq!(ed.minibuffer.as_ref().unwrap().prompt, "Zap to char: ");
+        type_into_prompt(&mut ed, "w");
+        assert_eq!(ed.buffer_text(), "orld");
+        assert_eq!(ed.kill_ring.current(), Some("say hello w"));
+    }
+
+    #[test]
+    fn c_x_f_prompts_for_fill_column() {
+        let mut ed = editor("x");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('f'));
+        assert_eq!(
+            ed.minibuffer.as_ref().unwrap().prompt,
+            "Change fill-column from 70 to: "
+        );
+        ed.minibuffer.as_mut().unwrap().set_text("42");
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.settings.fill_column, 42);
+        assert!(
+            ed.message.contains("Fill column set to 42"),
+            "{}",
+            ed.message
+        );
+    }
+
+    #[test]
+    fn c_x_c_o_deletes_blank_lines() {
+        let mut ed = editor("a\n\n\nb");
+        ed.buffer.set_point(Point::new(0, 0));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('o'));
+        assert_eq!(ed.buffer_text(), "a\nb");
+    }
+
+    #[test]
+    fn c_x_tab_indents_the_current_line() {
+        let mut ed = editor("aa\nbb");
+        ed.buffer.set_point(Point::new(0, 0));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::code(KeyCode::Tab));
+        let width = ed.settings.tab_width;
+        assert_eq!(
+            ed.buffer.lines[0].iter().collect::<String>(),
+            format!("{}aa", " ".repeat(width))
+        );
+        assert_eq!(ed.buffer.lines[1].iter().collect::<String>(), "bb");
+    }
+
+    #[test]
+    fn c_m_backslash_indents_the_region() {
+        let mut ed = editor("    one\ntwo\n");
+        ed.buffer.set_point(Point::new(0, 0));
+        ed.buffer.push_mark(Point::new(1, 3), true);
+        ed.handle_key(Key::meta_ctrl('\\'));
+        assert_eq!(ed.buffer_text(), "    one\n    two\n");
+    }
+
+    #[test]
+    fn m_bracket_moves_about_half_a_page() {
+        let text = "line\n".repeat(80);
+        let mut ed = editor(&text);
+        ed.buffer.set_point(Point::new(60, 0));
+        let before = ed.buffer.point.row;
+        ed.handle_key(Key::alt('['));
+        let after = ed.buffer.point.row;
+        assert!(after < before, "expected a backward move");
+        ed.handle_key(Key::alt(']'));
+        assert_eq!(ed.buffer.point.row, before);
+    }
+
+    // ------------------------------------------------------ query replace
+
+    fn start_query_replace(ed: &mut Editor, from: &str, to: &str) {
+        ed.handle_key(Key::alt('%'));
+        type_into_prompt(ed, from);
+        type_into_prompt(ed, to);
+    }
+
+    #[test]
+    fn m_percent_prompts_for_query_replace() {
+        let mut ed = editor("x");
+        ed.handle_key(Key::alt('%'));
+        assert_eq!(ed.minibuffer.as_ref().unwrap().prompt, "Query replace: ");
+        type_into_prompt(&mut ed, "");
+        assert!(ed.minibuffer.is_none());
+        assert_eq!(ed.message, "Quit");
+    }
+
+    #[test]
+    fn query_replace_yes_and_no() {
+        let mut ed = editor("foo bar foo");
+        start_query_replace(&mut ed, "foo", "baz");
+        assert!(ed.query_replace.is_some());
+        assert_eq!(ed.message, "Query replacing foo with baz");
+        ed.handle_key(Key::ch('n'));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "foo bar baz");
+        assert_eq!(ed.message, "Replaced 1 occurrence");
+        assert!(ed.query_replace.is_none());
+    }
+
+    #[test]
+    fn query_replace_backspace_skips() {
+        let mut ed = editor("x x x");
+        start_query_replace(&mut ed, "x", "y");
+        ed.handle_key(Key::ch('n'));
+        ed.handle_key(Key::code(KeyCode::Backspace));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "x x y");
+    }
+
+    #[test]
+    fn query_replace_bang_replaces_all_with_separate_undos() {
+        let mut ed = editor("aa aa aa");
+        start_query_replace(&mut ed, "aa", "b");
+        ed.handle_key(Key::ch('!'));
+        assert_eq!(ed.buffer_text(), "b b b");
+        assert_eq!(ed.message, "Replaced 3 occurrences");
+        for expected in ["b b aa", "b aa aa", "aa aa aa"] {
+            ed.handle_key(Key::ctrl('x'));
+            ed.handle_key(Key::ch('u'));
+            assert_eq!(ed.buffer_text(), expected);
+        }
+    }
+
+    #[test]
+    fn query_replace_preserves_case() {
+        let mut ed = editor("Foo and FOO");
+        start_query_replace(&mut ed, "foo", "bar");
+        ed.handle_key(Key::ch('y'));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "Bar and BAR");
+        assert_eq!(ed.message, "Replaced 2 occurrences");
+    }
+
+    #[test]
+    fn query_replace_dot_replaces_one_and_exits() {
+        let mut ed = editor("x x x");
+        start_query_replace(&mut ed, "x", "y");
+        ed.handle_key(Key::ch('.'));
+        assert_eq!(ed.buffer_text(), "y x x");
+        assert!(ed.query_replace.is_none());
+    }
+
+    #[test]
+    fn query_replace_caret_returns_to_previous_match() {
+        let mut ed = editor("x x");
+        start_query_replace(&mut ed, "x", "y");
+        ed.handle_key(Key::ch('^'));
+        assert_eq!(ed.message, "No previous occurrence");
+        ed.handle_key(Key::ch('n'));
+        ed.handle_key(Key::ch('^'));
+        assert_eq!(ed.buffer.point, Point::new(0, 0));
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "y x");
+    }
+
+    #[test]
+    fn query_replace_quit_and_no_match() {
+        let mut ed = editor("x x");
+        start_query_replace(&mut ed, "x", "y");
+        ed.handle_key(Key::ch('q'));
+        assert!(ed.query_replace.is_none());
+        assert_eq!(ed.buffer_text(), "x x");
+
+        let mut ed = editor("abc");
+        start_query_replace(&mut ed, "zzz", "y");
+        assert!(ed.query_replace.is_none());
+        assert_eq!(ed.message, "No occurrence of zzz");
+    }
+
+    #[test]
+    fn replace_string_replaces_everything_from_point() {
+        let mut ed = editor("aa bb aa");
+        ed.handle_key(Key::alt('x'));
+        type_into_prompt(&mut ed, "replace-string");
+        assert_eq!(ed.minibuffer.as_ref().unwrap().prompt, "Replace string: ");
+        type_into_prompt(&mut ed, "aa");
+        assert_eq!(
+            ed.minibuffer.as_ref().unwrap().prompt,
+            "Replace string aa with: "
+        );
+        type_into_prompt(&mut ed, "bb");
+        assert_eq!(ed.buffer_text(), "bb bb bb");
+        assert_eq!(ed.message, "Replaced 2 occurrences");
+    }
+
+    // ------------------------------------------------- isearch extensions
+
+    #[test]
+    fn isearch_m_c_toggles_case_sensitivity() {
+        let mut ed = editor("Hello world hello");
+        ed.handle_key(Key::ctrl('s'));
+        type_chars(&mut ed, "hello");
+        // Smart case: a lower-case query matches "Hello" first.
+        assert_eq!(ed.buffer.point, Point::new(0, 0));
+        ed.handle_key(Key::alt('c'));
+        // Case-sensitive now: the first match is the lower-case "hello".
+        assert_eq!(ed.buffer.point, Point::new(0, 12));
+        ed.handle_key(Key::code(KeyCode::Enter));
+    }
+
+    #[test]
+    fn isearch_c_w_yanks_the_word_at_point() {
+        let mut ed = editor("hello world");
+        ed.handle_key(Key::ctrl('s'));
+        ed.handle_key(Key::ch('h'));
+        // Point sits at the start of the one-character match.
+        assert_eq!(ed.buffer.point, Point::new(0, 0));
+        ed.handle_key(Key::ctrl('w'));
+        // The rest of the word at point is appended: "h" + "ello".
+        let query: String = ed.search.as_ref().unwrap().query.iter().collect();
+        assert_eq!(query, "hello");
+        assert_eq!(ed.buffer.point, Point::new(0, 0));
+        ed.handle_key(Key::code(KeyCode::Enter));
+    }
+
+    #[test]
+    fn isearch_m_percent_starts_query_replace() {
+        let mut ed = editor("one two one");
+        ed.handle_key(Key::ctrl('s'));
+        type_chars(&mut ed, "one");
+        assert!(ed.search.is_some());
+        ed.handle_key(Key::alt('%'));
+        assert!(ed.search.is_none());
+        assert_eq!(
+            ed.minibuffer.as_ref().unwrap().prompt,
+            "Query replace one with: "
+        );
+        type_into_prompt(&mut ed, "TWO");
+        assert!(ed.query_replace.is_some());
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "TWO two one");
+        ed.handle_key(Key::ch('y'));
+        assert_eq!(ed.buffer_text(), "TWO two TWO");
+        assert!(ed.query_replace.is_none());
+        assert_eq!(ed.message, "Replaced 2 occurrences");
+    }
+
+    // ------------------------------------------------------------- repeat
+
+    #[test]
+    fn c_x_z_repeats_the_last_command() {
+        let mut ed = editor("");
+        type_chars(&mut ed, "abc");
+        assert_eq!(ed.buffer_text(), "abc");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('z'));
+        // Each typed character is its own command, so repeat inserts the
+        // last one again, like Emacs.
+        assert_eq!(ed.buffer_text(), "abcc");
+        ed.handle_key(Key::ch('z'));
+        assert_eq!(ed.buffer_text(), "abccc");
+        // Any other key cancels the repeat and runs normally.
+        ed.handle_key(Key::ch('q'));
+        assert_eq!(ed.buffer_text(), "abcccq");
+    }
+
+    #[test]
+    fn c_x_z_repeats_word_movement() {
+        let mut ed = editor("one two three");
+        ed.handle_key(Key::alt('f'));
+        assert_eq!(ed.buffer.point, Point::new(0, 3));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('z'));
+        assert_eq!(ed.buffer.point, Point::new(0, 7));
+    }
+
+    #[test]
+    fn c_x_z_repeats_an_m_x_command() {
+        let mut ed = editor("x x");
+        ed.handle_key(Key::alt('x'));
+        type_into_prompt(&mut ed, "query-replace");
+        assert!(ed.minibuffer.is_some());
+        ed.handle_key(Key::ctrl('g'));
+        assert!(ed.minibuffer.is_none());
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('z'));
+        assert!(ed.minibuffer.is_some());
+        assert_eq!(ed.minibuffer.as_ref().unwrap().prompt, "Query replace: ");
+    }
+
+    #[test]
+    fn c_x_z_repeats_numeric_arguments() {
+        let mut ed = editor("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ch('3'));
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 3);
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('z'));
+        assert_eq!(ed.buffer.point.row, 6);
+    }
+
+    #[test]
+    fn m_x_repeat_replays_the_previous_command() {
+        let mut ed = editor("one two three");
+        ed.handle_key(Key::alt('f'));
+        assert_eq!(ed.buffer.point, Point::new(0, 3));
+        ed.handle_key(Key::alt('x'));
+        type_into_prompt(&mut ed, "repeat");
+        assert_eq!(ed.buffer.point, Point::new(0, 7));
     }
 }

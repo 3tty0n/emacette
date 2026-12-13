@@ -596,6 +596,7 @@ fn build_truncated_text_rows(
                 &theme,
                 None,
                 None,
+                &[],
                 false,
                 &[],
                 None,
@@ -631,13 +632,7 @@ fn build_truncated_text_rows(
 
         let region = selection_range(editor, row, chars);
 
-        let search = editor.search.as_ref().and_then(|search| {
-            let current = search.current?;
-            if current.row != row {
-                return None;
-            }
-            Some((current.col, current.col + search.query.len()))
-        });
+        let (search, lazy) = match_ranges(editor, row, chars);
 
         draw_line(
             &mut line,
@@ -649,6 +644,7 @@ fn build_truncated_text_rows(
             &theme,
             region,
             search,
+            &lazy,
             highlight_trailing,
             &spell,
             rainbow.as_deref(),
@@ -700,6 +696,7 @@ fn build_wrapped_text_rows(
                 &theme,
                 None,
                 None,
+                &[],
                 false,
                 &[],
                 None,
@@ -728,13 +725,7 @@ fn build_wrapped_text_rows(
             wrap_end(chars, start_idx, start_display, body_width, tab_width);
 
         let region = selection_range(editor, row, chars);
-        let search = editor.search.as_ref().and_then(|search| {
-            let current = search.current?;
-            if current.row != row {
-                return None;
-            }
-            Some((current.col, current.col + search.query.len()))
-        });
+        let (search, lazy) = match_ranges(editor, row, chars);
 
         let mut out = String::new();
         if gutter > 0 {
@@ -761,6 +752,7 @@ fn build_wrapped_text_rows(
             &theme,
             region,
             search,
+            &lazy,
             highlight_trailing,
             &spell,
             rainbow.as_deref(),
@@ -809,6 +801,45 @@ fn selection_range(editor: &Editor, row: usize, chars: &[char]) -> Option<(usize
     })
 }
 
+/// Current match and other matches on one row.
+type MatchRanges = (Option<(usize, usize)>, Vec<(usize, usize)>);
+
+/// The current match and the other matches on `row`, used to highlight
+/// isearch and query-replace results (Emacs `lazy-highlight`).
+fn match_ranges(editor: &Editor, row: usize, chars: &[char]) -> MatchRanges {
+    if let Some(qr) = editor.query_replace.as_ref() {
+        let len = qr.pattern.len();
+        let current = qr
+            .current
+            .filter(|p| p.row == row)
+            .map(|p| (p.col, p.col + len));
+        let others = crate::search::all_in_line(chars, &qr.pattern, true)
+            .into_iter()
+            .filter(|col| current.map_or(true, |(from, _)| *col != from))
+            .map(|col| (col, col + len))
+            .collect();
+        return (current, others);
+    }
+    if let Some(search) = editor.search.as_ref() {
+        if search.query.is_empty() {
+            return (None, Vec::new());
+        }
+        let fold = search.fold();
+        let len = search.query.len();
+        let current = search
+            .current
+            .filter(|p| p.row == row)
+            .map(|p| (p.col, p.col + len));
+        let others = crate::search::all_in_line(chars, &search.query, fold)
+            .into_iter()
+            .filter(|col| current.map_or(true, |(from, _)| *col != from))
+            .map(|col| (col, col + len))
+            .collect();
+        return (current, others);
+    }
+    (None, Vec::new())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_line(
     out: &mut String,
@@ -820,6 +851,7 @@ fn draw_line(
     theme: &Theme,
     region: Option<(usize, usize)>,
     search: Option<(usize, usize)>,
+    lazy: &[(usize, usize)],
     highlight_trailing: bool,
     spell: &[(usize, usize)],
     rainbow: Option<&[u8]>,
@@ -958,10 +990,20 @@ fn draw_line(
             if idx >= from && idx < to {
                 style = theme.search;
             }
-        } else if let Some((from, to)) = region {
-            if idx >= from && idx < to {
-                if let Some(bg) = theme.region.bg {
+        }
+        if search.map_or(true, |(from, to)| idx < from || idx >= to) {
+            // Other matches of the running search get a quieter background
+            // than the current match (Emacs `lazy-highlight`).
+            if let Some(bg) = theme.search.bg.or(theme.region.bg) {
+                if lazy.iter().any(|(from, to)| idx >= *from && idx < *to) {
                     style = style.with_bg(bg);
+                }
+            }
+            if let Some((from, to)) = region {
+                if idx >= from && idx < to {
+                    if let Some(bg) = theme.region.bg {
+                        style = style.with_bg(bg);
+                    }
                 }
             }
         }
@@ -1906,6 +1948,7 @@ mod tests {
             &Theme::dark(),
             None,
             None,
+            &[],
             false,
             &[],
             None,
@@ -2250,5 +2293,45 @@ mod tests {
         // Mode line + cursor addressing only.
         assert!(frame.output.len() < 200, "{} bytes", frame.output.len());
         assert!(frame.output.contains("C7"));
+    }
+
+    #[test]
+    fn match_ranges_reports_current_and_other_matches() {
+        let mut ed = Editor::from_text("foo bar foo\n", None, Config::default());
+        ed.handle_key(Key::ctrl('s'));
+        for c in "foo".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        let chars: Vec<char> = "foo bar foo".chars().collect();
+        let (current, others) = match_ranges(&ed, 0, &chars);
+        assert_eq!(current, Some((0, 3)));
+        assert_eq!(others, vec![(8, 11)]);
+
+        // Without a search, nothing is highlighted.
+        let ed = Editor::from_text("foo bar foo\n", None, Config::default());
+        let (current, others) = match_ranges(&ed, 0, &chars);
+        assert_eq!(current, None);
+        assert!(others.is_empty());
+    }
+
+    #[test]
+    fn query_replace_renders_with_its_match_highlighted() {
+        let mut ed = Editor::from_text("foo bar foo\n", None, Config::default());
+        ed.handle_key(Key::alt('%'));
+        for c in "foo".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        for c in "baz".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert!(ed.query_replace.is_some());
+        let chars: Vec<char> = "foo bar foo".chars().collect();
+        let (current, others) = match_ranges(&ed, 0, &chars);
+        assert_eq!(current, Some((0, 3)));
+        assert_eq!(others, vec![(8, 11)]);
+        let frame = render(&mut ed, 40, 8);
+        assert!(!frame.output.is_empty());
     }
 }

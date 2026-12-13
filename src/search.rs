@@ -9,6 +9,37 @@ pub struct SearchState {
     pub dir: i32,
     pub current: Option<Point>,
     pub wrapped: bool,
+    /// Explicit case-folding toggle (`M-c` during isearch).  `None` uses the
+    /// smart default: case-insensitive unless the query has uppercase
+    /// characters.
+    pub case: Option<bool>,
+}
+
+impl SearchState {
+    /// Whether matching currently ignores case.
+    pub fn fold(&self) -> bool {
+        self.case
+            .unwrap_or_else(|| !self.query.iter().any(|c| c.is_uppercase()))
+    }
+
+    pub fn query_string(&self) -> String {
+        self.query.iter().collect()
+    }
+}
+
+/// Every match position of `needle` in `line`, including overlapping ones.
+/// Used to highlight the other matches while searching (lazy highlight).
+pub fn all_in_line(line: &[char], needle: &[char], fold: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut from = 0;
+    while let Some(idx) = find_in_line(line, needle, from, fold) {
+        out.push(idx);
+        from = idx + 1;
+    }
+    out
 }
 
 pub fn fold_char(c: char) -> char {

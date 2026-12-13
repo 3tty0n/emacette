@@ -635,6 +635,52 @@ def test_search_does_not_activate_region():
     )
 
 
+def test_transpose_lines():
+    path = tmpfile("one\ntwo\n")
+    code, out, _ = run(
+        [BIN, path],
+        [b"\x0e", b"\x1bt", b"\x18\x13", b"\x18\x03"],
+        cols=COLS,
+        rows=ROWS,
+        expect=b"emacette",
+    )
+    with open(path, encoding="utf-8") as handle:
+        content = handle.read()
+    check("M-t transposes lines", code == 0 and content == "two\none\n", repr(content))
+
+
+def test_query_replace():
+    path = tmpfile("foo bar foo\n")
+    code, out, _ = run(
+        [BIN, path],
+        [b"\x1b%", b"foo\r", b"baz\r", b"!", b"\x18\x13", b"\x18\x03"],
+        cols=COLS,
+        rows=ROWS,
+        expect=b"emacette",
+    )
+    with open(path, encoding="utf-8") as handle:
+        content = handle.read()
+    check(
+        "M-% query-replace ! replaces every match",
+        code == 0 and content == "baz bar baz\n",
+        repr(content),
+    )
+
+
+def test_repeat_command():
+    path = tmpfile("")
+    code, out, _ = run(
+        [BIN, path],
+        [b"abc", b"\x18z", b"\x18\x13", b"\x18\x03"],
+        cols=COLS,
+        rows=ROWS,
+        expect=b"emacette",
+    )
+    with open(path, encoding="utf-8") as handle:
+        content = handle.read()
+    check("C-x z repeats the last command", code == 0 and content == "abcc", repr(content))
+
+
 def test_help_overlay():
     path = tmpfile("")
     # F1 (xterm), q to close, then quit.
@@ -843,6 +889,9 @@ def main():
     test_escape_meta_word_motion()
     test_search_and_insert()
     test_search_does_not_activate_region()
+    test_transpose_lines()
+    test_query_replace()
+    test_repeat_command()
     test_help_overlay()
     test_git_commit()
     test_git_commit(dev_tty=True)

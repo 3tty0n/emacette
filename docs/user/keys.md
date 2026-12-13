@@ -43,17 +43,41 @@ scroll position. `C-x C-f` opens a file in the current pane. See
 - `C-f` / `C-b` — forward / backward one character.
 - `C-n` / `C-p` — next / previous line.
 - `M-f` / `M-b` — forward / backward one word.
+- `M-a` / `M-e` — backward / forward sentence.
 - `C-a` / `C-e` — beginning / end of line.
 - `M-<` / `M->` — beginning / end of buffer.
 - `C-v` / `M-v` — page down / page up.
+- `M-[` / `M-]` — half a page backward / forward (`C-x [` / `C-x ]` are aliases).
 - `M-g g` — go to line.
 - `M-g n` / `M-g p` — next / previous LSP diagnostic.
 - `C-l` — recentre the screen and repaint.
+
+## Numeric arguments
+
+- `C-u` — set a numeric argument. `C-u C-u` is 16; digits typed after `C-u`
+  replace the 4 (`C-u 5` is 5, `C-u 1 2` is 12).
+- `M-<digit>` — set a numeric argument directly; `M-1 M-2` is 12.
+- The argument applies to the next command and is then consumed; `C-g` cancels
+  it. Prefix keys such as `C-x` keep it for the command that follows.
+- Commands that take a count: `C-n` / `C-p` (lines), `C-f` / `C-b`
+  (characters), `M-f` / `M-b` (words), `M-a` / `M-e` (sentences), `C-d` /
+  `C-h` / `DEL` (characters), `C-k` (lines, as one kill), `M-d` / `M-DEL`
+  (words, as one kill), `C-o` (lines), `C-v` / `M-v` (lines), `M-z`
+  (occurrences).
+- The argument is echoed in the echo area as `4-` or `5`, as in Emacs.
+
+## Mark ring
+
+- Setting a mark with `C-SPC` records the position; each buffer keeps its own
+  ring of up to 16 marks.
+- `C-u C-SPC` — pop mark: move point to the most recent recorded mark. Repeat
+  it to cycle through the ring, as Emacs does.
 
 ## Editing and regions
 
 - `C-d` / `DEL` — delete a character; delete the active region when one is selected.
 - `M-d` / `M-DEL` — kill the next / previous word.
+- `M-k` — kill to the end of the current sentence.
 - `C-k` — kill to the end of the line.
 - `C-y` / `M-y` — yank / yank-pop.
 - `C-SPC` or `C-@` — set the mark and start a region.
@@ -61,11 +85,28 @@ scroll position. `C-x C-f` opens a file in the current pane. See
 - `M-w` — copy the region to the kill ring.
 - `C-x C-x` — exchange point and mark.
 - `C-x h` — mark the whole buffer.
+- `M-h` — mark the paragraph: point at its start, mark at its end.
+- `C-M-@` — set the mark one word forward.
 - `C-g` — cancel, or deactivate the mark.
 - `C-t` — transpose characters.
+- `M-t` — transpose the current line with the previous one.
+- `M-^` — join the current line to the previous one (`M-x join-line`).
+- `C-M-o` — split the current line at point; the moved part is indented to
+  the split column.
+- `M-q` — fill (re-wrap) the paragraph around point at the fill column.
 - `M-u` / `M-l` / `M-c` — upcase / downcase / capitalise the word or region.
 - `C-o` — open a line below point.
-- `C-/` or `C-_` — undo; `C-x C-r` (or `M-x redo`) redoes.
+- `C-/`, `C-_`, or `C-x u` — undo; `C-x C-r` (or `M-x redo`) redoes.
+- `C-x z` — repeat the last command; type `z` again to repeat it more times.
+- `M-%` — query replace (see below).
+- `M-z` — zap to char: kill through the next occurrence of a character.
+- `C-x C-o` — delete the blank lines around point.
+- `C-x TAB` — shift the region or current line right by `tab_width` columns
+  (a numeric argument sets the number of columns).
+- `C-M-\` — re-indent the region to the indentation of the line above.
+- `C-x f` — set the fill column used by auto-fill and `M-q`.
+- `M-=` — report the lines, sentences, words, and characters in the buffer
+  (or in the active region).
 - `TAB` / `S-TAB` — indent / unindent.
 - `M-;` — comment or uncomment the current line or region.
 - Opening `(`, `[`, `{`, `"`, `'`, and `` ` `` inserts the matching closing
@@ -113,10 +154,33 @@ See [Rectangles](rectangles.md) for details and examples.
 
 - `C-s` / `C-r` — incremental search forward / backward.
 - `C-s` / `C-r` again — next / previous match.
+- `M-c` — toggle case sensitivity for the current search.
+- `C-w` — append the word (or character) at the match to the search string.
+- `M-%` — start query-replace with the current search string.
+- Other matches are highlighted faintly while you type, and the current match
+  is highlighted more strongly.
 - `RET` — accept the match and set the mark at the starting point without
   activating the region; `C-x C-x` returns to the starting point.
 - `C-g` — abort the search and restore the original point.
 - Matching is case-insensitive unless the query contains an uppercase character.
+
+## Query replace
+
+- `M-%` (`M-x query-replace`) — ask for the string to replace, then for its
+  replacement. Matching is case-insensitive and the replacement preserves the
+  case of each match (`Foo` becomes `Bar`, `FOO` becomes `BAR`).
+- `C-x z` repeats the whole `M-x` command, including its prompts.
+- `SPC` / `y` — replace this occurrence and move to the next.
+- `n` / `DEL` — skip this occurrence.
+- `.` — replace this occurrence and quit.
+- `!` — replace all remaining occurrences; each replacement is its own undo
+  step.
+- `^` — go back to the previous occurrence.
+- `q` or `RET` — quit; `C-g` cancels.
+- `?` — show the query-replace keys; `C-l` recentres the screen.
+- Any other key exits query-replace and runs normally.
+- `M-x replace-string` replaces every match from point to the end of the
+  buffer without asking.
 
 ## Minibuffer
 
