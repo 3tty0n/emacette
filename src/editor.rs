@@ -1027,11 +1027,10 @@ impl Editor {
         };
         let text = mb.text();
         let needle = text.to_lowercase();
-        let mut candidates: Vec<String> = self
-            .buffer_names()
-            .into_iter()
-            .filter(|name| !needle.is_empty() && name.to_lowercase().starts_with(&needle))
-            .collect();
+        let mut candidates: Vec<String> = self.buffer_names();
+        if !needle.is_empty() {
+            candidates.retain(|name| name.to_lowercase().starts_with(&needle));
+        }
         candidates.sort();
         candidates.dedup();
         self.offer_completions(candidates, "buffers", advance);
