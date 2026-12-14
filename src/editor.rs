@@ -3178,8 +3178,44 @@ impl Editor {
         if !buffer.lines.is_empty() {
             buffer.point = Point::new(0, 0);
         }
-        self.set_buffer(buffer);
+        self.show_listing(buffer);
         self.message = format!("{} buffers", listed.len());
+    }
+
+    /// Show a generated listing (buffer list) in the active window, keeping
+    /// the previous buffer alive in its slot.
+    fn show_listing(&mut self, buffer: Buffer) {
+        let version = buffer.version;
+        let mode = buffer_mode(&buffer);
+        let settings = self.config.settings_for(mode);
+        self.buffer.point = self.view.point;
+        self.sync_active_view();
+        self.stash_buffer_state(self.active_buffer);
+        self.buffers.push(BufferSlot {
+            buffer: Some(buffer),
+            lsp: None,
+            diagnostics: Vec::new(),
+            last_lsp_version: version,
+            settings,
+            mode,
+            spell: SpellState::default(),
+        });
+        let buffer_index = self.buffers.len() - 1;
+        let active = self.windows.active();
+        self.windows.window_mut(active).buffer = buffer_index;
+        self.active_buffer = buffer_index;
+        self.load_buffer_state(buffer_index);
+        self.editor_completion = None;
+        self.search = None;
+        self.query_replace = None;
+        self.view = self.windows.active_window().view;
+        self.view.point = self.buffer.point;
+        self.view.clamp(&self.buffer);
+        self.view.ensure_visible(&self.buffer);
+        Self::apply_view_settings(&mut self.view, &self.settings);
+        self.sync_active_view();
+        self.needs_redraw = true;
+        self.start_lsp();
     }
 
     /// `(display name, modified, character size, line count)` for one buffer-list
