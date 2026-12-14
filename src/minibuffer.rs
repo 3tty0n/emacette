@@ -27,6 +27,10 @@ pub enum PromptKind {
     },
     ZapToChar,
     SetFillColumn,
+    /// `C-x b`: choose an existing buffer, including hidden ones.
+    SwitchToBuffer,
+    /// `C-x k`: choose a buffer to discard, hidden or not.
+    KillBuffer,
 }
 
 #[derive(Clone, Debug)]

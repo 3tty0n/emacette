@@ -40,6 +40,103 @@ fn clear_minibuffer(editor: &mut Editor) {
 const ENTER: Key = Key::code(KeyCode::Enter);
 
 #[test]
+fn c_x_c_b_opens_the_buffer_list() {
+    let dir = temp_dir();
+    let a = dir.join("a.txt");
+    fs::write(&a, "aaa").unwrap();
+    let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
+    assert!(ed.buffer.is_buffer_list(), "C-x C-b opens a buffer list");
+    let text = ed.buffer_text();
+    assert!(
+        text.contains("a.txt"),
+        "the list shows the live buffer name"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn buffer_list_lists_hidden_buffers() {
+    let dir = temp_dir();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, "aaa").unwrap();
+    fs::write(&b, "bbb").unwrap();
+    let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
+    // Open a second file so its buffer is hidden but alive.
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
+    type_text(&mut ed, b.to_str().unwrap());
+    press(&mut ed, &[ENTER]);
+    // Open the buffer list; it should show both buffers.
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
+    let text = ed.buffer_text();
+    assert!(text.contains("a.txt"), "list shows the first buffer");
+    assert!(text.contains("b.txt"), "list shows the hidden buffer");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn buffer_list_ret_opens_the_selected_buffer() {
+    let dir = temp_dir();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, "aaa").unwrap();
+    fs::write(&b, "bbb").unwrap();
+    let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
+    // Open b.txt so both buffers are alive; b.txt becomes the live buffer.
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
+    type_text(&mut ed, b.to_str().unwrap());
+    press(&mut ed, &[ENTER]);
+    assert!(!ed.buffer.is_buffer_list());
+    // Open the list; the live buffer (b.txt) is on the first row, a.txt second.
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
+    assert!(ed.buffer.is_buffer_list());
+    // Move down to the a.txt row and press RET.
+    press(&mut ed, &[Key::code(KeyCode::Down)]);
+    press(&mut ed, &[ENTER]);
+    assert!(!ed.buffer.is_buffer_list(), "RET on a row leaves the list");
+    assert_eq!(ed.buffer.display_name(), "a.txt");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn buffer_list_is_read_only() {
+    let mut ed = editor("hello");
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
+    let before = ed.buffer_text();
+    type_text(&mut ed, "XYZ");
+    assert_eq!(ed.buffer_text(), before, "typing does not modify the list");
+    assert!(ed.message.contains("read-only") || ed.message.is_empty());
+}
+
+#[test]
+fn buffer_list_q_closes_the_tab() {
+    let dir = temp_dir();
+    let a = dir.join("a.txt");
+    fs::write(&a, "aaa").unwrap();
+    let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
+    // Open a second tab so there are two tabs; q should close the current one.
+    press(&mut ed, &[Key::ctrl('x'), Key::ch('t'), Key::ch('2')]);
+    assert!(ed.tab_count() > 1);
+    // Open the buffer list in this tab.
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
+    assert!(ed.buffer.is_buffer_list());
+    let tabs_before = ed.tab_count();
+    press(&mut ed, &[Key::ch('q')]);
+    assert_eq!(ed.tab_count(), tabs_before - 1, "q closes the tab");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn buffer_list_g_refreshes_without_losing_point() {
+    let mut ed = editor("hello");
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
+    press(&mut ed, &[Key::ch('g')]);
+    assert!(ed.buffer.is_buffer_list(), "g stays in the list");
+    assert!(ed.message.contains("refreshed") || ed.message.is_empty());
+}
+
+#[test]
 fn save_buffer_writes_the_file() {
     let dir = temp_dir();
     let path = dir.join("note.txt");

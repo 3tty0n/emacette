@@ -75,6 +75,9 @@ pub enum Cmd {
     OtherWindow,
     DeleteWindow,
     DeleteOtherWindows,
+    SwitchToBuffer,
+    KillBuffer,
+    ListBuffers,
     QueryReplace,
     ReplaceString,
     TransposeLines,
@@ -156,6 +159,10 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("other-window", Cmd::OtherWindow),
     ("delete-window", Cmd::DeleteWindow),
     ("delete-other-windows", Cmd::DeleteOtherWindows),
+    ("switch-to-buffer", Cmd::SwitchToBuffer),
+    ("kill-buffer", Cmd::KillBuffer),
+    ("list-buffers", Cmd::ListBuffers),
+    ("buffer-list", Cmd::ListBuffers),
     ("beginning-of-buffer", Cmd::Beginning),
     ("end-of-buffer", Cmd::End),
     ("query-replace", Cmd::QueryReplace),
@@ -231,12 +238,15 @@ enum ConfirmKind {
     EmptyCommit,
     Revert,
     DiredDelete,
+    KillBuffer,
 }
 
 #[derive(Clone, Debug)]
 struct Confirm {
     kind: ConfirmKind,
     question: String,
+    /// For `KillBuffer`: the slot to discard once the answer is yes.
+    target: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -954,6 +964,160 @@ impl Editor {
         }
     }
 
+    // ------------------------------------------------------- buffer names
+
+    /// Every reachable buffer name: the live buffer first, then hidden slots
+    /// in index order.  Two files sharing a basename yield the same name twice,
+    /// and the prompt cannot tell them apart.
+    fn buffer_names(&self) -> Vec<String> {
+        let mut names = vec![self.buffer.display_name()];
+        for (index, slot) in self.buffers.iter().enumerate() {
+            if index != self.active_buffer {
+                if let Some(buffer) = &slot.buffer {
+                    names.push(buffer.display_name());
+                }
+            }
+        }
+        names
+    }
+
+    /// Resolve a typed name to a buffer slot.  An exact (case-insensitive)
+    /// match wins; otherwise a unique prefix selects the buffer.
+    fn find_buffer_by_name(&self, name: &str) -> Option<usize> {
+        let needle = name.to_lowercase();
+        if self.buffer.display_name().to_lowercase() == needle {
+            return Some(self.active_buffer);
+        }
+        if let Some(index) = self.buffers.iter().position(|slot| {
+            slot.buffer
+                .as_ref()
+                .is_some_and(|b| b.display_name().to_lowercase() == needle)
+        }) {
+            return Some(index);
+        }
+        let mut matches = Vec::new();
+        if self
+            .buffer
+            .display_name()
+            .to_lowercase()
+            .starts_with(&needle)
+        {
+            matches.push(self.active_buffer);
+        }
+        for (index, slot) in self.buffers.iter().enumerate() {
+            if index != self.active_buffer
+                && slot
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|b| b.display_name().to_lowercase().starts_with(&needle))
+            {
+                matches.push(index);
+            }
+        }
+        if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        }
+    }
+
+    fn complete_buffer(&mut self, advance: bool) {
+        let Some(mb) = self.minibuffer.as_ref() else {
+            return;
+        };
+        let text = mb.text();
+        let needle = text.to_lowercase();
+        let mut candidates: Vec<String> = self
+            .buffer_names()
+            .into_iter()
+            .filter(|name| !needle.is_empty() && name.to_lowercase().starts_with(&needle))
+            .collect();
+        candidates.sort();
+        candidates.dedup();
+        self.offer_completions(candidates, "buffers", advance);
+    }
+
+    fn prompt_switch_to_buffer(&mut self) {
+        self.minibuffer = Some(Minibuffer::new(
+            "Switch to buffer: ",
+            PromptKind::SwitchToBuffer,
+            "",
+        ));
+        self.prime_completion();
+    }
+
+    fn prompt_kill_buffer(&mut self) {
+        self.minibuffer = Some(Minibuffer::new("Kill buffer: ", PromptKind::KillBuffer, ""));
+        self.prime_completion();
+    }
+
+    /// `C-x b`: show the named buffer in the active window.  An empty prompt
+    /// re-selects the current buffer; a name that does not exist is an error.
+    fn switch_to_buffer_by_name(&mut self, name: &str) {
+        match self.find_buffer_by_name(name) {
+            Some(index) => {
+                self.show_buffer_in_active_window(index);
+                let name = self.buffer.display_name();
+                self.message = format!("Switched to buffer {name}");
+            }
+            None => {
+                self.message = format!("No buffer matches '{name}'");
+            }
+        }
+    }
+
+    /// `C-x k`: remove the named buffer, if it is not the last one.  A buffer
+    /// with unsaved changes asks first, like the other discard prompts.
+    fn kill_buffer_by_name(&mut self, name: &str) {
+        let Some(index) = self.find_buffer_by_name(name) else {
+            self.message = format!("No buffer matches '{name}'");
+            return;
+        };
+        let name = self.buffer_names().get(index).cloned().unwrap_or_default();
+        if self
+            .buffers
+            .get(index)
+            .and_then(|slot| slot.buffer.as_ref())
+            .is_some_and(|b| b.has_unsaved_changes())
+        {
+            self.confirm = Some(Confirm {
+                kind: ConfirmKind::KillBuffer,
+                question: format!("Buffer {name} has unsaved changes; kill it anyway? (y/n)"),
+                target: Some(index),
+            });
+            return;
+        }
+        self.remove_buffer(index);
+        self.message = format!("Buffer {name} killed");
+    }
+
+    /// Delete one buffer slot while preserving the window and buffer invariants.
+    /// The active slot is always occupied after this, so no window points at
+    /// nothing.
+    fn remove_buffer(&mut self, index: usize) {
+        if self.buffers.len() <= 1 {
+            return;
+        }
+        self.stash_buffer_state(self.active_buffer);
+        self.buffers.remove(index);
+        if self.buffers.is_empty() {
+            self.buffers.push(BufferSlot {
+                buffer: None,
+                lsp: None,
+                diagnostics: Vec::new(),
+                last_lsp_version: 0,
+                settings: self.settings.clone(),
+                mode: self.mode,
+                spell: SpellState::default(),
+            });
+        }
+        let new_active = self.active_buffer.min(self.buffers.len() - 1);
+        self.active_buffer = new_active;
+        self.load_buffer_state(new_active);
+        self.view.point = self.buffer.point;
+        self.needs_redraw = true;
+    }
+
     fn open_in_tab(&mut self, buffer: Buffer, new_file: bool) {
         let name = buffer.display_name();
         let lines = buffer.line_count();
@@ -1190,7 +1354,7 @@ impl Editor {
             self.update_search();
             return;
         }
-        if self.buffer.dired_dir.is_some() {
+        if self.buffer.dired_dir.is_some() || self.buffer.is_buffer_list() {
             self.message = "Text is read-only".into();
             return;
         }
@@ -1838,6 +2002,16 @@ impl Editor {
             }
         }
 
+        if self.buffer.is_buffer_list() {
+            if self.handle_buffer_list_key(&key) {
+                return;
+            }
+            if self.buffer_list_edit_key(&key) {
+                self.message = "Text is read-only".into();
+                return;
+            }
+        }
+
         // Digits typed after `C-u` build the numeric argument instead of
         // inserting themselves.
         if self.arg_collect && !key.ctrl && !key.alt {
@@ -2117,6 +2291,14 @@ impl Editor {
             'e' => self.forward_sentence_cmd(),
             'k' => self.kill_sentence_cmd(),
             'h' => self.mark_paragraph_cmd(),
+            '{' => {
+                let n = self.arg_count();
+                self.buffer.move_paragraph_start(n);
+            }
+            '}' => {
+                let n = self.arg_count();
+                self.buffer.move_paragraph_end(n);
+            }
             'z' => self.prompt_zap_to_char(),
             '=' => self.count_words_cmd(),
             '%' => self.prompt_query_replace(None),
@@ -2193,6 +2375,9 @@ impl Editor {
                 KeyCode::Char('o') if !key.ctrl && !key.alt => self.other_window(),
                 KeyCode::Char('0') if !key.ctrl && !key.alt => self.delete_window(),
                 KeyCode::Char('1') if !key.ctrl && !key.alt => self.delete_other_windows(),
+                KeyCode::Char('b') if key.ctrl => self.list_buffers(),
+                KeyCode::Char('b') if !key.ctrl && !key.alt => self.prompt_switch_to_buffer(),
+                KeyCode::Char('k') if !key.ctrl && !key.alt => self.prompt_kill_buffer(),
                 KeyCode::Char('s') => self.save_buffer(),
                 _ => self.message = format!("C-x {} is unbound", key.display()),
             },
@@ -2555,9 +2740,9 @@ impl Editor {
             .collect();
         let indent_width = display_width(&indent, tab_width);
         let mut words: Vec<String> = Vec::new();
-        for row in first..=last {
+        for line in &self.buffer.lines[first..=last] {
             let mut word = String::new();
-            for &c in &self.buffer.lines[row] {
+            for &c in line {
                 if c == ' ' || c == '\t' {
                     if !word.is_empty() {
                         words.push(std::mem::take(&mut word));
@@ -2955,9 +3140,166 @@ impl Editor {
         }
     }
 
+    // ------------------------------------------------------- buffer list
+
+    /// `C-x C-b` / `M-x list-buffers`: show the buffer list in the active
+    /// window.  The listing is regenerated from live buffer state on every
+    /// invocation, so it is never stale when it appears.
+    fn list_buffers(&mut self) {
+        let mut listed: Vec<(String, bool, usize, usize)> = Vec::new();
+        // (display name, modified, character size, line count) per row.
+
+        // The live buffer comes first, then hidden slots.  Existing listings
+        // are skipped so the list never shows itself.
+        if !self.buffer.is_buffer_list() {
+            listed.push(Self::buffer_list_stats(&self.buffer));
+        }
+        for (index, slot) in self.buffers.iter().enumerate() {
+            if index != self.active_buffer {
+                if let Some(buffer) = &slot.buffer {
+                    if !buffer.is_buffer_list() {
+                        listed.push(Self::buffer_list_stats(buffer));
+                    }
+                }
+            }
+        }
+
+        let mut text = String::new();
+        let mut names: Vec<String> = Vec::with_capacity(listed.len());
+        for (name, modified, size, lines) in &listed {
+            let mark = if *modified { '*' } else { ' ' };
+            text.push_str(&format!("{mark} {name:<20} {size:>8} {lines:>7}\n"));
+            names.push(name.clone());
+        }
+
+        let mut buffer = Buffer::from_text(&text, None);
+        buffer.buffer_list = Some(names);
+        // Point starts on the first listed row.
+        if !buffer.lines.is_empty() {
+            buffer.point = Point::new(0, 0);
+        }
+        self.set_buffer(buffer);
+        self.message = format!("{} buffers", listed.len());
+    }
+
+    /// `(display name, modified, character size, line count)` for one buffer-list
+    /// row.
+    fn buffer_list_stats(buffer: &Buffer) -> (String, bool, usize, usize) {
+        (
+            buffer.display_name(),
+            buffer.modified,
+            buffer.text().chars().count(),
+            buffer.line_count(),
+        )
+    }
+
+    /// Buffer-list keys.  Returns true when the key was consumed.
+    fn handle_buffer_list_key(&mut self, key: &Key) -> bool {
+        match key.code {
+            KeyCode::Enter if !key.ctrl && !key.alt => {
+                self.buffer_list_open();
+                true
+            }
+            KeyCode::Char('g') if !key.ctrl && !key.alt => {
+                self.buffer_list_refresh();
+                true
+            }
+            KeyCode::Char('q') if !key.ctrl && !key.alt => {
+                self.close_tab();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keys that would edit the buffer; listings reject them.
+    fn buffer_list_edit_key(&self, key: &Key) -> bool {
+        match key.code {
+            KeyCode::Char(_) if !key.ctrl && !key.alt => true,
+            KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab if !key.ctrl && !key.alt => true,
+            KeyCode::Backspace | KeyCode::Delete => true,
+            KeyCode::Char(c) if key.ctrl => {
+                matches!(
+                    c.to_ascii_lowercase(),
+                    'd' | 'h' | 'k' | 'y' | 'w' | 't' | 'o' | 'j' | '/' | '_' | '7'
+                )
+            }
+            KeyCode::Char(c) if key.alt => !matches!(
+                c,
+                'f' | 'b'
+                    | 'a'
+                    | 'e'
+                    | '<'
+                    | '>'
+                    | 'v'
+                    | 'w'
+                    | 'g'
+                    | 'x'
+                    | 'm'
+                    | 'h'
+                    | '='
+                    | '['
+                    | ']'
+            ),
+            _ => false,
+        }
+    }
+
+    /// `RET` on a row: show that buffer in the active window, replacing the
+    /// list.
+    fn buffer_list_open(&mut self) {
+        let row = self.buffer.point.row;
+        let Some(name) = self.buffer.buffer_list_name(row).map(str::to_string) else {
+            self.message = "No buffer on this line".into();
+            return;
+        };
+        match self.find_buffer_by_name(&name) {
+            Some(index) => {
+                if index == self.active_buffer {
+                    self.message = format!("Buffer {name} is already displayed");
+                } else {
+                    self.show_buffer_in_active_window(index);
+                    self.message = format!("Switched to buffer {name}");
+                }
+            }
+            None => {
+                self.message = format!("No buffer matches '{name}'");
+            }
+        }
+    }
+
+    /// Re-read the buffer list, keeping point on the same row when it still
+    /// exists.
+    fn buffer_list_refresh(&mut self) {
+        let current = self
+            .buffer
+            .buffer_list_name(self.buffer.point.row)
+            .map(str::to_string);
+        let previous_row = self.buffer.point.row;
+        self.list_buffers();
+        let last = self.buffer.line_count().saturating_sub(1);
+        let row = match current {
+            Some(name) => self
+                .buffer
+                .buffer_list
+                .as_ref()
+                .and_then(|names| names.iter().position(|n| n == &name))
+                .unwrap_or(0),
+            None => previous_row,
+        }
+        .min(last);
+        self.buffer.point = Point::new(row, 0);
+        self.view.point = self.buffer.point;
+        self.message = "Buffer list refreshed".into();
+    }
+
     fn save_buffer(&mut self) {
         if self.buffer.dired_dir.is_some() {
             self.message = "Dired buffer is read-only".into();
+            return;
+        }
+        if self.buffer.is_buffer_list() {
+            self.message = "Buffer list is read-only".into();
             return;
         }
         if self.buffer.path.is_none() {
@@ -2980,7 +3322,7 @@ impl Editor {
     }
 
     fn save_and_quit(&mut self) {
-        if self.buffer.dired_dir.is_some() {
+        if self.buffer.dired_dir.is_some() || self.buffer.is_buffer_list() {
             self.request_hidden_saves(true);
             return;
         }
@@ -2998,6 +3340,7 @@ impl Editor {
                     self.confirm = Some(Confirm {
                         kind: ConfirmKind::EmptyCommit,
                         question: "Empty commit message; finish anyway? (y/n)".into(),
+                        target: None,
                     });
                 } else {
                     self.request_hidden_saves(true);
@@ -3012,6 +3355,7 @@ impl Editor {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::AbortCommit,
                 question: "Abort commit and discard changes? (y/n)".into(),
+                target: None,
             });
         } else {
             self.finish_quit(1);
@@ -3058,6 +3402,7 @@ impl Editor {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::QuitSaveHidden,
                 question: format!("Save changes to {name}? (y/n)"),
+                target: None,
             });
             return;
         }
@@ -3072,6 +3417,7 @@ impl Editor {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::QuitUnsavedBuffers,
                 question: "Modified buffers remain. Quit anyway? (y/n)".into(),
+                target: None,
             });
         } else if self.quit_after_hidden_saves {
             self.finish_quit(0);
@@ -3126,11 +3472,13 @@ impl Editor {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::QuitSaveUnnamed,
                 question: "Save this buffer to a file? (y/n)".into(),
+                target: None,
             });
         } else {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::QuitSave,
                 question: format!("Save changes to {}? (y/n)", self.buffer.display_name()),
+                target: None,
             });
         }
     }
@@ -3213,6 +3561,15 @@ impl Editor {
                     self.dired_delete_flagged();
                 } else {
                     self.message = "Delete canceled".into();
+                }
+            }
+            ConfirmKind::KillBuffer => {
+                if yes {
+                    if let Some(index) = confirm.target {
+                        self.remove_buffer(index);
+                    }
+                } else {
+                    self.message = "Kill canceled".into();
                 }
             }
         }
@@ -4047,6 +4404,20 @@ impl Editor {
                     self.message = "Fill column must be a number".into();
                 }
             },
+            PromptKind::SwitchToBuffer => {
+                if trimmed.is_empty() {
+                    return;
+                }
+                self.push_history(&trimmed);
+                self.switch_to_buffer_by_name(&trimmed);
+            }
+            PromptKind::KillBuffer => {
+                if trimmed.is_empty() {
+                    return;
+                }
+                self.push_history(&trimmed);
+                self.kill_buffer_by_name(&trimmed);
+            }
         }
     }
 
@@ -4064,6 +4435,7 @@ impl Editor {
         match kind {
             PromptKind::Mx => self.complete_command(true),
             PromptKind::FindFile | PromptKind::WriteFile { .. } => self.complete_path(true),
+            PromptKind::SwitchToBuffer | PromptKind::KillBuffer => self.complete_buffer(true),
             PromptKind::GotoLine
             | PromptKind::SpellReplace { .. }
             | PromptKind::RectangleString
@@ -4083,6 +4455,7 @@ impl Editor {
         match kind {
             PromptKind::Mx => self.complete_command(false),
             PromptKind::FindFile | PromptKind::WriteFile { .. } => self.complete_path(false),
+            PromptKind::SwitchToBuffer | PromptKind::KillBuffer => self.complete_buffer(false),
             PromptKind::GotoLine
             | PromptKind::SpellReplace { .. }
             | PromptKind::RectangleString
@@ -4468,6 +4841,7 @@ impl Editor {
                 "Delete {flagged} flagged {}? (y/n)",
                 if flagged == 1 { "item" } else { "items" },
             ),
+            target: None,
         });
     }
 
@@ -4718,6 +5092,9 @@ impl Editor {
             Cmd::KillSentence => self.kill_sentence_cmd(),
             Cmd::ForwardSentence => self.forward_sentence_cmd(),
             Cmd::BackwardSentence => self.backward_sentence_cmd(),
+            Cmd::SwitchToBuffer => self.prompt_switch_to_buffer(),
+            Cmd::KillBuffer => self.prompt_kill_buffer(),
+            Cmd::ListBuffers => self.list_buffers(),
             Cmd::Repeat => self.repeat_command(),
         }
     }
@@ -4743,6 +5120,10 @@ impl Editor {
             self.dired_refresh();
             return;
         }
+        if self.buffer.is_buffer_list() {
+            self.list_buffers();
+            return;
+        }
         if self.buffer.has_unsaved_changes() {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::Revert,
@@ -4750,6 +5131,7 @@ impl Editor {
                     "Discard changes to {} and revert? (y/n)",
                     self.buffer.display_name()
                 ),
+                target: None,
             });
             return;
         }
@@ -4838,10 +5220,10 @@ fn matching_pair(open: char, close: char) -> bool {
     )
 }
 
-/// Mode for a buffer. Dired listings always stay in plain-text mode
-/// regardless of the directory name.
+/// Mode for a buffer. Dired listings and the buffer list always stay in
+/// plain-text mode regardless of the directory name.
 fn buffer_mode(buffer: &Buffer) -> Lang {
-    if buffer.dired_dir.is_some() {
+    if buffer.dired_dir.is_some() || buffer.is_buffer_list() {
         return Lang::Plain;
     }
     let first_line: String = buffer

@@ -71,10 +71,18 @@ spelling state, LSP server and diagnostics, and modified marker.
 - `tab-new`
 - `tab-close`
 
+## Buffer management
+
+- `C-x b` — switch to a buffer by name (with completion).
+- `C-x k` — kill a buffer by name (prompts when it has unsaved changes).
+- `C-x C-b` — open the buffer list, showing every live buffer with its size,
+  line count, and modified marker. `RET` on a row switches to that buffer;
+  `g` refreshes; `q` closes the tab.
+
 ## Limitations
 
-- There is no buffer list. A hidden unnamed buffer (for example one replaced
-  by `C-x C-f`) cannot be selected again and is discarded on quit.
+- A hidden unnamed buffer (for example one replaced by `C-x C-f`) can be
+  selected again with `C-x b` or the buffer list, but is discarded on quit.
 - New tabs all show an empty `*scratch*` buffer; there is no buffer naming or
   renaming command.
 

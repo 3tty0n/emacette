@@ -1260,6 +1260,8 @@ fn build_modeline(editor: &Editor) -> String {
     };
     let mode = if editor.buffer.dired_dir.is_some() {
         "Dired"
+    } else if editor.buffer.is_buffer_list() {
+        "List"
     } else {
         editor.mode.name()
     };

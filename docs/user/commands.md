@@ -14,6 +14,13 @@ minibuffer completion, and [Spelling](spelling.md) for spell checking.
 - `save-buffer` — save the current buffer.
 - `write-file` — write the buffer to a different file.
 - `revert-buffer` — reload the file from disk.
+- `switch-to-buffer` — show the named buffer in the current window (with
+  completion).
+- `kill-buffer` — remove the named buffer, prompting first when it has unsaved
+  changes.
+- `list-buffers` — open the buffer list, showing every live buffer with its
+  size, line count, and modified marker. `RET` on a row switches to that
+  buffer; `g` refreshes; `q` closes the tab.
 - `kill-emacs` — quit; ask only when the buffer text has changed.
 - `save-buffers-kill-terminal` — alias for `kill-emacs`.
 

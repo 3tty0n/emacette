@@ -214,6 +214,10 @@ pub struct Buffer {
     pub dired_dir: Option<PathBuf>,
     /// For dired-style listings: the entries in row order, header excluded.
     pub dired_entries: Vec<DiredEntry>,
+    /// For buffer-list-style listings: the listed buffer names, one per row.
+    /// `Some` (even when empty) marks the buffer as a generated listing,
+    /// exactly like `dired_dir` marks a dired listing.
+    pub buffer_list: Option<Vec<String>>,
     pub modified: bool,
     pub line_ending: LineEnding,
     /// Bumped on every change; used to invalidate syntax highlighting.
@@ -285,6 +289,7 @@ impl Buffer {
             path,
             dired_dir: None,
             dired_entries: Vec::new(),
+            buffer_list: None,
             modified: false,
             line_ending: if crlf {
                 LineEnding::Crlf
@@ -387,6 +392,22 @@ impl Buffer {
         true
     }
 
+    /// True when this buffer is a generated buffer listing, the way a dired
+    /// buffer is a generated directory listing.
+    pub fn is_buffer_list(&self) -> bool {
+        self.buffer_list.is_some()
+    }
+
+    /// The listed buffer name for buffer row `row` (`None` for rows past the
+    /// listing).  Rows map one-to-one onto the stored names; there is no
+    /// header row to skip.
+    pub fn buffer_list_name(&self, row: usize) -> Option<&str> {
+        self.buffer_list
+            .as_ref()
+            .and_then(|names| names.get(row))
+            .map(String::as_str)
+    }
+
     // ---------------------------------------------------------------- info
 
     pub fn line_count(&self) -> usize {
@@ -405,6 +426,8 @@ impl Buffer {
             .unwrap_or_else(|| {
                 if self.dired_dir.is_some() {
                     "/".to_string()
+                } else if self.buffer_list.is_some() {
+                    "*Buffer List*".to_string()
                 } else {
                     "*scratch*".to_string()
                 }
@@ -465,9 +488,9 @@ impl Buffer {
 
     /// True when the buffer text differs from the last loaded/saved text.
     pub fn has_unsaved_changes(&self) -> bool {
-        // Dired listings are generated from the filesystem and can never be
-        // saved, so a mark or a refresh is not unsaved work.
-        if self.dired_dir.is_some() {
+        // Generated listings (dired, buffer list) are built from live state and
+        // can never be saved, so a mark or a refresh is not unsaved work.
+        if self.dired_dir.is_some() || self.buffer_list.is_some() {
             return false;
         }
         self.render_text() != self.saved_text
@@ -1188,8 +1211,7 @@ impl Buffer {
         let rect = self.rectangle_bounds()?;
         let width = rect.width();
         let mut lines = Vec::with_capacity(rect.height());
-        for row in rect.top..=rect.bottom {
-            let line = &self.lines[row];
+        for line in &self.lines[rect.top..=rect.bottom] {
             let end = rect.right.min(line.len());
             let start = rect.left.min(end);
             let mut text: String = line[start..end].iter().collect();
@@ -1393,9 +1415,14 @@ impl Buffer {
 
         let mut removed = String::new();
         removed.push_str(&self.lines[row][col..].iter().collect::<String>());
-        for r in (row + 1)..=end {
+        for line in self
+            .lines
+            .iter()
+            .skip(row + 1)
+            .take(end.saturating_sub(row))
+        {
             removed.push('\n');
-            removed.push_str(&self.lines[r].iter().collect::<String>());
+            removed.push_str(&line.iter().collect::<String>());
         }
 
         let old;
@@ -1738,6 +1765,133 @@ impl Buffer {
         removed
     }
 
+    /// `M-{` (`backward-paragraph`): move point to the start of the
+    /// paragraph containing point, or to the start of the previous paragraph
+    /// when already there.  A numeric argument moves several paragraphs.
+    pub fn move_paragraph_start(&mut self, count: usize) {
+        let mut target = self.paragraph_start(self.point);
+        for _ in 1..count.max(1) {
+            // Move to the previous paragraph's start.
+            let mut row = target.row.saturating_sub(1);
+            while row > 0 && Self::is_blank_line(&self.lines[row]) {
+                row -= 1;
+            }
+            let col = self
+                .lines
+                .get(row)
+                .map(|line| {
+                    line.iter()
+                        .position(|c| !Self::is_hspace(*c))
+                        .unwrap_or(line.len())
+                })
+                .unwrap_or(0);
+            target = Point::new(row, col);
+        }
+        self.point = target;
+        self.clamp_point();
+        self.goal_col = None;
+        self.last_yank = None;
+    }
+
+    /// `M-}` (`forward-paragraph`): move point to the end of the paragraph
+    /// containing point, or to the end of the next paragraph when already
+    /// there.  A numeric argument moves several paragraphs.
+    pub fn move_paragraph_end(&mut self, count: usize) {
+        let mut target = self.paragraph_end(self.point);
+        for _ in 1..count.max(1) {
+            // Move to the next paragraph's end: skip the current paragraph's
+            // trailing blank lines, then walk to the end of the next text.
+            let mut row = target.row + 1;
+            while row < self.lines.len() && Self::is_blank_line(&self.lines[row]) {
+                row += 1;
+            }
+            while row + 1 < self.lines.len() && !Self::is_blank_line(&self.lines[row + 1]) {
+                row += 1;
+            }
+            target = Point::new(row, self.lines[row].len());
+        }
+        self.point = target;
+        self.clamp_point();
+        self.goal_col = None;
+        self.last_yank = None;
+    }
+
+    /// The first non-blank character of the paragraph containing `p`.  When
+    /// `p` is already at a paragraph start, the start of the previous
+    /// paragraph is returned so repeated `M-{` walks backwards through the
+    /// buffer.
+    fn paragraph_start(&self, p: Point) -> Point {
+        // Find the paragraph containing p (or the next paragraph if p is on
+        // a blank line).
+        let (first, _) = match self.paragraph_bounds(p) {
+            Some(bounds) => bounds,
+            None => return Point::new(0, 0),
+        };
+        // If p is on the first line of the paragraph and already at the
+        // first non-blank character, move to the previous paragraph.
+        if p.row == first {
+            let col = self
+                .lines
+                .get(p.row)
+                .map(|line| {
+                    line.iter()
+                        .position(|c| !Self::is_hspace(*c))
+                        .unwrap_or(line.len())
+                })
+                .unwrap_or(0);
+            if p.col == col && p.row > 0 {
+                // Already at the start: move to the previous paragraph.
+                let mut row = p.row - 1;
+                while row > 0 && Self::is_blank_line(&self.lines[row]) {
+                    row -= 1;
+                }
+                let col = self
+                    .lines
+                    .get(row)
+                    .map(|line| {
+                        line.iter()
+                            .position(|c| !Self::is_hspace(*c))
+                            .unwrap_or(line.len())
+                    })
+                    .unwrap_or(0);
+                return Point::new(row, col);
+            }
+        }
+        self.paragraph_text_start(first)
+    }
+
+    /// The end of the last line of the paragraph containing `p`.  When `p`
+    /// is already at a paragraph end, the end of the next paragraph is
+    /// returned so repeated `M-}` walks forwards.
+    fn paragraph_end(&self, p: Point) -> Point {
+        // Find the paragraph containing p (or the next paragraph if p is on
+        // a blank line).
+        let (_, last) = match self.paragraph_bounds(p) {
+            Some(bounds) => bounds,
+            None => {
+                let row = self.lines.len().saturating_sub(1);
+                return Point::new(row, self.lines[row].len());
+            }
+        };
+        // If p is on the last line of the paragraph and already at the end,
+        // move to the next paragraph.
+        if p.row == last {
+            let col = self.lines[p.row].len();
+            if p.col == col && p.row + 1 < self.lines.len() {
+                // Already at the end: move to the next paragraph.
+                let mut row = p.row + 1;
+                while row < self.lines.len() && Self::is_blank_line(&self.lines[row]) {
+                    row += 1;
+                }
+                while row + 1 < self.lines.len() && !Self::is_blank_line(&self.lines[row + 1]) {
+                    row += 1;
+                }
+                return Point::new(row, self.lines[row].len());
+            }
+        }
+        Point::new(last, self.lines[last].len())
+    }
+
     /// `M-t`: exchange the current line with the previous one, leaving point
     /// where it was.
     pub fn transpose_lines(&mut self) -> bool {
@@ -2031,8 +2185,13 @@ impl Buffer {
         let mut chars = 0;
         let mut words = 0;
         let mut sentences = 0;
-        for row in start.row..=end.row {
-            let line = &self.lines[row];
+        for (row, line) in self
+            .lines
+            .iter()
+            .enumerate()
+            .skip(start.row)
+            .take(end.row - start.row + 1)
+        {
             let from = if row == start.row { start.col } else { 0 };
             let to = if row == end.row {
                 end.col.min(line.len())
@@ -3122,5 +3281,44 @@ mod tests {
         assert_eq!(sentences, 2);
         assert_eq!(words, 4);
         assert_eq!(chars, buf.render_text().chars().count());
+    }
+}
+
+#[cfg(test)]
+mod paragraph_movement_tests {
+    use super::*;
+
+    #[test]
+    fn move_paragraph_end_from_middle() {
+        let mut buf = Buffer::from_text("foo bar\nbaz qux\n\nhello world\n", None);
+        buf.set_point(Point::new(0, 4));
+        buf.move_paragraph_end(1);
+        assert_eq!(buf.point, Point::new(1, 7));
+    }
+
+    #[test]
+    fn move_paragraph_start_from_middle() {
+        let mut buf = Buffer::from_text("foo bar\nbaz qux\n\nhello world\n", None);
+        buf.set_point(Point::new(3, 5));
+        buf.move_paragraph_start(1);
+        assert_eq!(buf.point, Point::new(3, 0));
+    }
+
+    #[test]
+    fn repeated_move_paragraph_end() {
+        let mut buf = Buffer::from_text("foo bar\nbaz qux\n\nhello world\n", None);
+        buf.set_point(Point::new(0, 0));
+        buf.move_paragraph_end(1);
+        assert_eq!(buf.point, Point::new(1, 7));
+        buf.move_paragraph_end(1);
+        assert_eq!(buf.point, Point::new(3, 11));
+    }
+
+    #[test]
+    fn move_paragraph_with_numeric_argument() {
+        let mut buf = Buffer::from_text("one\n\ntwo\n\nthree\n", None);
+        buf.set_point(Point::new(0, 0));
+        buf.move_paragraph_end(2);
+        assert_eq!(buf.point, Point::new(2, 3));
     }
 }
