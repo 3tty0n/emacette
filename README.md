@@ -190,8 +190,6 @@ documentation split by audience: user-facing behavior belongs under
 
 ## Limitations
 
-- There is no buffer list command; hidden buffers are reused by opening their
-  file again.
 - UTF-8 only; binary and non-UTF-8 files are rejected.
 - Kill ring only; no system clipboard integration.
 - LSP support covers diagnostics and completion only; no hover, rename, or

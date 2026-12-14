@@ -18,6 +18,11 @@ Part of the [emacette user guide](README.md).
 - `C-x C-w` — write the buffer to a file (save as).
 - `C-x C-f` — find and show a file in the current window (no new tab). `RET`
   on a directory opens a [dired](dired.md) listing.
+- `C-x C-b` — open the buffer list, showing every live buffer with its size,
+  line count, and modified marker. `RET` on a row switches to that buffer;
+  `g` refreshes; `q` closes the tab.
+- `C-x b` — switch to a buffer by name (with completion).
+- `C-x k` — kill a buffer by name (prompts when it has unsaved changes).
 - `C-x t n` / `C-x t p` — next / previous tab.
 - `C-x t 2` — new tab with an empty buffer.
 - `C-x t 0` — close the current tab; `C-x t k` is an alias.
