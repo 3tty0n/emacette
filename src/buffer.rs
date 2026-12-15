@@ -1,8 +1,3 @@
-//! The text buffer: lines, point/mark, undo/redo and kill-ring operations.
-//!
-//! Lines are stored as `Vec<char>` so that column arithmetic is
-//! straightforward for multi-byte text (Japanese, emoji, ...).
-
 use std::fs;
 use std::io;
 #[cfg(unix)]
@@ -11,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 pub type Line = Vec<char>;
 
-/// A logical position in the buffer: row and *character* column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Point {
     pub row: usize,
@@ -24,8 +18,6 @@ impl Point {
     }
 }
 
-/// A rectangular selection between two points.  Rows are inclusive; columns
-/// are character columns, with `right` exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rectangle {
     pub top: usize,
@@ -66,7 +58,6 @@ impl LineEnding {
     }
 }
 
-/// Which style of edit a group of changes may be merged with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coalesce {
     Insert,
@@ -80,35 +71,23 @@ pub enum CaseOp {
     Capitalize,
 }
 
-/// The Emacs-style kill ring. The most recent kill is at `items[0]`.
-///
-/// Kills that are consecutive commands are combined into one entry, so
-/// `C-k C-k` or repeated `M-d` is restored by a single `C-y`.  Forward kills
-/// append and backward kills prepend, as in Emacs.
 #[derive(Clone, Debug, Default)]
 pub struct KillRing {
     items: Vec<String>,
     index: usize,
-    /// Whether the previous command was a kill.
     last_kill: bool,
-    /// Whether the current command has killed something.
     killing: bool,
 }
 
 impl KillRing {
-    /// Start a command. Kills only combine with the preceding entry when that
-    /// command was also a kill.
     pub fn begin_command(&mut self) {
         self.killing = false;
     }
 
-    /// Finish a command and remember whether it was a kill command.
     pub fn end_command(&mut self) {
         self.last_kill = self.killing;
     }
 
-    /// Record a kill. Consecutive kills extend the newest entry: `before`
-    /// prepends the text (a backward kill), otherwise it is appended.
     pub fn push_kill(&mut self, text: &str, before: bool) {
         self.killing = true;
         if text.is_empty() {
@@ -128,8 +107,6 @@ impl KillRing {
         self.push_entry(text);
     }
 
-    /// Record a copy (`M-w`). Copies never combine with kills and break a
-    /// running kill chain even when there is nothing to copy.
     pub fn push_copy(&mut self, text: &str) {
         self.last_kill = false;
         self.killing = false;
@@ -151,7 +128,6 @@ impl KillRing {
         self.items.get(self.index).map(String::as_str)
     }
 
-    /// Move to the previous kill, for `yank-pop`.
     pub fn rotate(&mut self) {
         if self.items.len() > 1 {
             self.index = (self.index + 1) % self.items.len();
@@ -174,8 +150,6 @@ struct Change {
     new: Vec<Line>,
 }
 
-/// One row of a dired-style listing, kept alongside the rendered text so
-/// keys can resolve the row at point without parsing the display columns.
 #[derive(Clone, Debug)]
 pub struct DiredEntry {
     pub name: String,
@@ -190,47 +164,45 @@ struct UndoGroup {
     coalesce: Option<Coalesce>,
 }
 
-/// One node of the undo tree.  `parent` is the state node undo moves to;
-/// `group` is the change that leads from the parent state into this state.
 #[derive(Clone, Debug)]
 struct UndoNode {
     parent: Option<usize>,
     group: UndoGroup,
 }
 
-/// Maximum number of entries kept in the mark ring (Emacs's `mark-ring-max`).
+#[derive(Clone, Debug)]
+pub struct UndoTreeRow {
+    pub id: usize,
+    pub depth: usize,
+    pub rails: Vec<bool>,
+    pub last: bool,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UndoTreeListing {
+    pub rows: Vec<usize>,
+    pub parents: Vec<Option<usize>>,
+    pub source: String,
+}
+
 pub const MARK_RING_MAX: usize = 16;
 
 pub struct Buffer {
     pub lines: Vec<Line>,
     pub point: Point,
     pub mark: Option<Point>,
-    /// Whether the mark is active. A mark can be set but inactive (for
-    /// example after incremental search): it still supports `C-x C-x` and
-    /// explicit region commands, but the range is not highlighted and
-    /// ordinary typing does not replace it.
     mark_active: bool,
-    /// Previously set marks, most recent last. `C-u C-SPC` cycles through
-    /// it with `pop_mark`.
     mark_ring: Vec<Point>,
-    /// Rectangle-mark mode: an active mark selects a rectangle instead of a
-    /// contiguous region.  The mode stays on after killing a rectangle so the
-    /// next yank can restore it.
     rectangle_mode: bool,
     pub path: Option<PathBuf>,
-    /// For dired-style listings: the directory this buffer lists.
     pub dired_dir: Option<PathBuf>,
-    /// For dired-style listings: the entries in row order, header excluded.
     pub dired_entries: Vec<DiredEntry>,
-    /// For buffer-list-style listings: the listed buffer names, one per row.
-    /// `Some` (even when empty) marks the buffer as a generated listing,
-    /// exactly like `dired_dir` marks a dired listing.
     pub buffer_list: Option<Vec<String>>,
+    pub undo_tree: Option<UndoTreeListing>,
     pub modified: bool,
     pub line_ending: LineEnding,
-    /// Bumped on every change; used to invalidate syntax highlighting.
     pub version: u64,
-    /// Lowest row touched since the last `dirty_from` read. `usize::MAX` = clean.
     pub dirty_from: usize,
 
     goal_col: Option<usize>,
@@ -299,6 +271,7 @@ impl Buffer {
             dired_dir: None,
             dired_entries: Vec::new(),
             buffer_list: None,
+            undo_tree: None,
             modified: false,
             line_ending: if crlf {
                 LineEnding::Crlf
@@ -363,11 +336,6 @@ impl Buffer {
         Ok(buffer)
     }
 
-    /// Build a dired-style listing of `dir`.  Row 0 is the header, the next
-    /// rows are `.`, `..`, and the directory's entries sorted by name, each
-    /// rendered as `mark permissions size mtime name`.  Directories end with
-    /// `/`.  The buffer's path is the directory itself, `dired_dir` marks it
-    /// as a listing, and `dired_entries` mirrors rows 1.. in order.
     pub fn dired(dir: &Path) -> io::Result<Self> {
         let mut rows: Vec<(String, bool, Option<fs::Metadata>)> = Vec::new();
         rows.push((".".to_string(), true, fs::metadata(dir).ok()));
@@ -399,21 +367,16 @@ impl Buffer {
             .map(|(name, is_dir, _)| DiredEntry { name, is_dir })
             .collect();
         if !buffer.dired_entries.is_empty() {
-            // Start on the first entry, skipping the header row.
             buffer.point.row = 1;
         }
         Ok(buffer)
     }
 
-    /// The dired entry for buffer row `row` (`None` for the header and for
-    /// rows past the listing).
     pub fn dired_row(&self, row: usize) -> Option<&DiredEntry> {
         row.checked_sub(1)
             .and_then(|index| self.dired_entries.get(index))
     }
 
-    /// Set the leading mark character of the dired row at `row`.  Marks are
-    /// kept in the rendered text (`*` = marked, `D` = flagged for deletion).
     pub fn dired_set_mark(&mut self, row: usize, mark: char) -> bool {
         if self.dired_dir.is_none() {
             return false;
@@ -432,15 +395,10 @@ impl Buffer {
         true
     }
 
-    /// True when this buffer is a generated buffer listing, the way a dired
-    /// buffer is a generated directory listing.
     pub fn is_buffer_list(&self) -> bool {
         self.buffer_list.is_some()
     }
 
-    /// The listed buffer name for buffer row `row` (`None` for rows past the
-    /// listing).  Rows map one-to-one onto the stored names; there is no
-    /// header row to skip.
     pub fn buffer_list_name(&self, row: usize) -> Option<&str> {
         self.buffer_list
             .as_ref()
@@ -448,7 +406,120 @@ impl Buffer {
             .map(String::as_str)
     }
 
-    // ---------------------------------------------------------------- info
+    pub fn is_undo_tree(&self) -> bool {
+        self.undo_tree.is_some()
+    }
+
+    pub fn undo_tree_node(&self, row: usize) -> Option<usize> {
+        self.undo_tree
+            .as_ref()
+            .and_then(|tree| tree.rows.get(row).copied())
+    }
+
+    pub fn undo_tree_source(&self) -> Option<&str> {
+        self.undo_tree.as_ref().map(|tree| tree.source.as_str())
+    }
+
+    pub fn undo_tree_rows(&self) -> Vec<UndoTreeRow> {
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); self.undo.len()];
+        for (id, node) in self.undo.iter().enumerate().skip(1) {
+            let parent = node.parent.unwrap_or(0).min(id - 1);
+            children[parent].push(id);
+        }
+        let mut rows = Vec::with_capacity(self.undo.len());
+        let mut stack: Vec<(usize, usize, Vec<bool>, bool)> =
+            vec![(0, 0, Vec::new(), children[0].is_empty())];
+        while let Some((id, depth, rails, last)) = stack.pop() {
+            let count = children[id].len();
+            let mut pending: Vec<(usize, usize, Vec<bool>, bool)> = Vec::with_capacity(count);
+            for (index, &child) in children[id].iter().enumerate().rev() {
+                let mut child_rails = Vec::with_capacity(depth);
+                child_rails.extend_from_slice(&rails);
+                if depth > 0 {
+                    child_rails.push(count > 1 && index + 1 < count);
+                }
+                pending.push((child, depth + 1, child_rails, index + 1 == count));
+            }
+            rows.push(UndoTreeRow {
+                id,
+                depth,
+                rails,
+                last,
+                current: id == self.current,
+            });
+            stack.extend(pending);
+        }
+        rows
+    }
+
+    pub fn undo_tree_summary(&self, id: usize) -> String {
+        let Some(node) = self.undo.get(id) else {
+            return "root".to_string();
+        };
+        if id == 0 {
+            return "root".to_string();
+        }
+        let mut inserted = 0usize;
+        let mut deleted = 0usize;
+        for change in &node.group.changes {
+            let rows = change.old.len().max(change.new.len());
+            for index in 0..rows {
+                let old_len = change.old.get(index).map_or(0, Vec::len);
+                let new_len = change.new.get(index).map_or(0, Vec::len);
+                inserted += new_len.saturating_sub(old_len);
+                deleted += old_len.saturating_sub(new_len);
+            }
+        }
+        let kind = if inserted > 0 && deleted == 0 {
+            "insert"
+        } else if deleted > 0 && inserted == 0 {
+            "delete"
+        } else {
+            "change"
+        };
+        format!("{kind} +{inserted} -{deleted}")
+    }
+
+    pub fn goto_undo_node(&mut self, target: usize) -> bool {
+        if target >= self.undo.len() || target == self.current {
+            return false;
+        }
+        let mut up: Vec<usize> = Vec::new();
+        let mut current = self.current;
+        while current > 0 {
+            up.push(current);
+            current = self.undo[current].parent.unwrap_or(0);
+        }
+        let mut down: Vec<usize> = Vec::new();
+        let mut current = target;
+        while current > 0 && !up.contains(&current) {
+            down.push(current);
+            current = self.undo[current].parent.unwrap_or(0);
+        }
+        let ancestor = current;
+        while self.current != ancestor {
+            let group = self.undo[self.current].group.clone();
+            let parent = self.undo[self.current].parent.unwrap_or(0);
+            self.redo.push(self.current);
+            self.apply_undo(&group);
+            self.current = parent;
+        }
+        down.reverse();
+        for id in down {
+            let group = self.undo[id].group.clone();
+            if self.redo.last() == Some(&id) {
+                self.redo.pop();
+            }
+            self.apply_redo(&group);
+            self.current = id;
+        }
+        self.point = Point::new(
+            self.undo[self.current].group.after.row,
+            self.undo[self.current].group.after.col,
+        );
+        self.clamp_point();
+        true
+    }
 
     pub fn line_count(&self) -> usize {
         self.lines.len()
@@ -468,6 +539,8 @@ impl Buffer {
                     "/".to_string()
                 } else if self.buffer_list.is_some() {
                     "*Buffer List*".to_string()
+                } else if self.undo_tree.is_some() {
+                    "*Undo-Tree*".to_string()
                 } else {
                     "*scratch*".to_string()
                 }
@@ -483,7 +556,6 @@ impl Buffer {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// Serialize the buffer (honouring the file's line ending style).
     pub fn render_text(&self) -> String {
         let eol = self.line_ending.text();
         let mut out = String::with_capacity(self.lines.iter().map(Vec::len).sum::<usize>() + 16);
@@ -507,8 +579,6 @@ impl Buffer {
         out
     }
 
-    // ------------------------------------------------------------- loading
-
     pub fn save(&mut self) -> io::Result<PathBuf> {
         let path = self.path.clone().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "buffer has no file name")
@@ -529,17 +599,12 @@ impl Buffer {
         Ok(())
     }
 
-    /// True when the buffer text differs from the last loaded/saved text.
     pub fn has_unsaved_changes(&self) -> bool {
-        // Generated listings (dired, buffer list) are built from live state and
-        // can never be saved, so a mark or a refresh is not unsaved work.
         if self.dired_dir.is_some() || self.buffer_list.is_some() {
             return false;
         }
         self.render_text() != self.saved_text
     }
-
-    // ------------------------------------------------------------ movement
 
     fn clamp_point(&mut self) {
         if self.point.row >= self.lines.len() {
@@ -590,10 +655,6 @@ impl Buffer {
         let target = self.point.row as isize + delta;
         let row = target.clamp(0, max_row) as usize;
         self.point.row = row;
-        // Emacs's `next-line`/`previous-line` fall back to the end or the
-        // beginning of the line when the buffer ends before the requested
-        // line. This also lets a downward selection reach the last line of a
-        // buffer that does not end with a newline.
         self.point.col = if target > max_row {
             self.lines[row].len()
         } else if target < 0 {
@@ -637,7 +698,6 @@ impl Buffer {
         self.last_yank = None;
     }
 
-    /// Point moved to the first non-blank character of the line.
     pub fn back_to_indentation(&mut self) {
         let indent = self.lines[self.point.row]
             .iter()
@@ -668,7 +728,6 @@ impl Buffer {
         }
     }
 
-    /// The character *after* point, treating a line break as `'\n'`.
     fn char_after(&self, p: Point) -> Option<char> {
         let line = &self.lines[p.row];
         if p.col < line.len() {
@@ -680,7 +739,6 @@ impl Buffer {
         }
     }
 
-    /// The character *before* point, treating a line break as `'\n'`.
     fn char_before(&self, p: Point) -> Option<char> {
         if p.col > 0 {
             Some(self.lines[p.row][p.col - 1])
@@ -695,7 +753,6 @@ impl Buffer {
         self.word_forward_point_from(self.point)
     }
 
-    /// `forward-word` from an arbitrary position.
     pub fn word_forward_point_from(&self, from: Point) -> Point {
         let mut p = from;
         while let Some(c) = self.char_after(p) {
@@ -752,17 +809,12 @@ impl Buffer {
         self.goal_col = None;
     }
 
-    // -------------------------------------------------------------- undo
-
     pub fn begin_command(&mut self) {
         self.changes.clear();
         self.group_start = self.point;
     }
 
     pub fn end_command(&mut self, coalesce: Option<Coalesce>) {
-        // Any command that is not itself a coalescable edit seals the
-        // previous undo group, so typing across a cursor movement does not
-        // merge into one undo step.
         if coalesce.is_none() && self.current > 0 {
             self.undo[self.current].group.coalesce = None;
         }
@@ -902,7 +954,36 @@ impl Buffer {
         !self.redo.is_empty()
     }
 
-    /// Path of the sidecar file that persists this buffer's undo tree.
+    pub fn undo_current(&self) -> usize {
+        self.current
+    }
+
+    pub fn undo_tree_row_count(&self) -> usize {
+        match &self.undo_tree {
+            Some(tree) => tree.rows.len(),
+            None => self.undo.len(),
+        }
+    }
+
+    pub fn undo_tree_parent_id(&self, id: usize) -> Option<usize> {
+        self.undo.get(id).and_then(|node| node.parent)
+    }
+
+    pub fn undo_tree_parent(&self, row: usize) -> Option<usize> {
+        self.undo_tree
+            .as_ref()
+            .and_then(|tree| tree.parents.get(row).copied().flatten())
+    }
+
+    pub fn undo_tree_children(&self, row: usize) -> Vec<usize> {
+        let Some(tree) = &self.undo_tree else {
+            return Vec::new();
+        };
+        (0..tree.rows.len())
+            .filter(|&other| tree.parents.get(other).copied().flatten() == Some(row))
+            .collect()
+    }
+
     fn undo_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()
@@ -1048,8 +1129,6 @@ impl Buffer {
         (nodes, current, redo)
     }
 
-    // ------------------------------------------------------------ editing
-
     pub fn insert_char(&mut self, c: char) {
         if c == '\n' {
             self.newline(false);
@@ -1064,7 +1143,6 @@ impl Buffer {
         self.goal_col = None;
     }
 
-    /// Insert text, splitting lines on `'\n'`, as one undoable change.
     pub fn insert_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -1122,7 +1200,6 @@ impl Buffer {
         self.goal_col = None;
     }
 
-    /// C-o: open a new line after point, leaving point where it was.
     pub fn open_line(&mut self) -> bool {
         let row = self.point.row;
         let col = self.point.col;
@@ -1184,8 +1261,6 @@ impl Buffer {
         }
     }
 
-    /// Delete the range `[start, end)` and return the removed text.
-    /// Point is moved to `start`.
     pub fn delete_range(&mut self, start: Point, end: Point) -> String {
         let (start, end) = if start <= end {
             (start, end)
@@ -1257,11 +1332,6 @@ impl Buffer {
         removed
     }
 
-    // ------------------------------------------------------- kill / yank
-
-    /// The highlighted, *active* region. An inactive mark is not a region,
-    /// even though point and mark may differ. Rectangle selections are
-    /// reported by `rectangle()` instead.
     pub fn region(&self) -> Option<(Point, Point)> {
         if !self.mark_active || self.rectangle_mode {
             return None;
@@ -1269,9 +1339,6 @@ impl Buffer {
         self.point_mark_range()
     }
 
-    /// The range between point and mark whenever a mark is set, active or not.
-    /// Explicit region commands (`C-w`, `M-w`, `delete-region`, ...) use this
-    /// so they keep working after a search moved point away from the mark.
     pub fn point_mark_range(&self) -> Option<(Point, Point)> {
         let mark = self.mark?;
         if mark == self.point {
@@ -1288,8 +1355,6 @@ impl Buffer {
         self.rectangle_mode
     }
 
-    /// Enable rectangle selection with the mark at point, or turn it off.
-    /// Returns whether rectangle mode is now on.
     pub fn toggle_rectangle_mark(&mut self) -> bool {
         if self.rectangle_mode {
             self.rectangle_mode = false;
@@ -1304,10 +1369,6 @@ impl Buffer {
         }
     }
 
-    /// Bounds of the rectangle defined by point and mark.  Explicit rectangle
-    /// commands work with an inactive mark too.  While rectangle mode is on,
-    /// the vertical-movement goal column stands in for point's column so a
-    /// rectangle over short lines keeps its width.
     pub fn rectangle_bounds(&self) -> Option<Rectangle> {
         let mark = self.mark?;
         let point_col = if self.rectangle_mode {
@@ -1333,7 +1394,6 @@ impl Buffer {
         })
     }
 
-    /// The highlighted rectangle, when rectangle-mark mode has an active mark.
     pub fn rectangle(&self) -> Option<Rectangle> {
         if !self.rectangle_mode || !self.mark_active {
             return None;
@@ -1356,9 +1416,6 @@ impl Buffer {
         }
     }
 
-    /// `C-u C-SPC`: move point to the most recent mark-ring entry and move
-    /// that entry to the front of the ring, so repeated presses cycle through
-    /// the marks in turn.
     pub fn pop_mark(&mut self) -> Option<Point> {
         let point = self.mark_ring.pop()?;
         self.point = point;
@@ -1368,8 +1425,6 @@ impl Buffer {
         Some(point)
     }
 
-    /// Set the mark at `point`. `activate` controls whether the mark starts
-    /// out as an active (highlighted) region.
     pub fn push_mark(&mut self, point: Point, activate: bool) {
         self.mark = Some(point);
         self.mark_active = activate;
@@ -1401,8 +1456,6 @@ impl Buffer {
         let Some((start, end)) = self.point_mark_range() else {
             return String::new();
         };
-        // A backward kill (point before mark) prepends when combined with the
-        // previous kill, so repeated kills read in buffer order.
         let before = self.mark.is_some_and(|mark| self.point < mark);
         let removed = self.delete_range(start, end);
         kill_ring.push_kill(&removed, before);
@@ -1421,7 +1474,6 @@ impl Buffer {
         text
     }
 
-    /// Delete the region without touching the kill ring.
     pub fn delete_region(&mut self) -> String {
         let Some((start, end)) = self.point_mark_range() else {
             return String::new();
@@ -1433,9 +1485,6 @@ impl Buffer {
         removed
     }
 
-    // --------------------------------------------------------- rectangles
-
-    /// Copy the rectangle defined by point and mark into padded lines.
     pub fn extract_rectangle(&self) -> Option<(Rectangle, Vec<String>)> {
         let rect = self.rectangle_bounds()?;
         let width = rect.width();
@@ -1478,7 +1527,6 @@ impl Buffer {
         self.last_yank = None;
     }
 
-    /// Delete the rectangle and return its padded contents.
     pub fn kill_rectangle_selection(&mut self) -> Option<(Rectangle, Vec<String>)> {
         let (rect, lines) = self.extract_rectangle()?;
         self.delete_rectangle_chars(rect);
@@ -1486,7 +1534,6 @@ impl Buffer {
         Some((rect, lines))
     }
 
-    /// Delete the rectangle without returning its contents.
     pub fn delete_rectangle_selection(&mut self) -> Option<Rectangle> {
         let rect = self.rectangle_bounds()?;
         self.delete_rectangle_chars(rect);
@@ -1494,8 +1541,6 @@ impl Buffer {
         Some(rect)
     }
 
-    /// Blank the rectangle with spaces, extending short lines to its right
-    /// edge.  Leaves rectangle-mark mode on.
     pub fn clear_rectangle_selection(&mut self) -> Option<Rectangle> {
         let rect = self.rectangle_bounds()?;
         for row in rect.top..=rect.bottom {
@@ -1516,8 +1561,6 @@ impl Buffer {
         Some(rect)
     }
 
-    /// Insert spaces across the rectangle's width, pushing existing text to
-    /// the right.  Leaves rectangle-mark mode on.
     pub fn open_rectangle_selection(&mut self) -> Option<Rectangle> {
         let rect = self.rectangle_bounds()?;
         let width = rect.width();
@@ -1537,8 +1580,6 @@ impl Buffer {
         Some(rect)
     }
 
-    /// Insert rectangle `lines` at `start`, padding short lines with spaces.
-    /// Rows are appended when the rectangle extends below the buffer.
     pub fn insert_rectangle_at(&mut self, start: Point, lines: &[String]) -> bool {
         if lines.is_empty() {
             return false;
@@ -1609,8 +1650,6 @@ impl Buffer {
             self.goal_col = None;
             "\n".to_string()
         } else {
-            // Still a kill command: a following kill should combine with the
-            // (empty) newest entry rather than start a new one.
             kill_ring.push_kill("", false);
             String::new()
         }
@@ -1630,9 +1669,6 @@ impl Buffer {
         removed
     }
 
-    /// `C-k` with a numeric argument: kill `count` lines starting at point as
-    /// a single kill-ring entry. The newline after the last killed line goes
-    /// too, unless that would eat into nothing (end of buffer).
     pub fn kill_lines(&mut self, count: usize, kill_ring: &mut KillRing) -> String {
         if count <= 1 {
             return self.kill_line(kill_ring);
@@ -1656,8 +1692,6 @@ impl Buffer {
 
         let old;
         if end < last {
-            // The newline after the killed range goes as well: the line
-            // below moves up to join the remainder of the starting line.
             removed.push('\n');
             old = self.lines[row..=end + 1].to_vec();
             self.lines[row].truncate(col);
@@ -1675,7 +1709,6 @@ impl Buffer {
         removed
     }
 
-    /// `M-d` with a numeric argument: kill `count` words as one entry.
     pub fn kill_words_forward(&mut self, count: usize, kill_ring: &mut KillRing) -> String {
         let mut removed = String::new();
         for _ in 0..count.max(1) {
@@ -1689,7 +1722,6 @@ impl Buffer {
         removed
     }
 
-    /// `M-DEL` with a numeric argument: kill `count` words as one entry.
     pub fn kill_words_backward(&mut self, count: usize, kill_ring: &mut KillRing) -> String {
         let mut removed = String::new();
         for _ in 0..count.max(1) {
@@ -1730,8 +1762,6 @@ impl Buffer {
         true
     }
 
-    // ---------------------------------------------------------- transforms
-
     pub fn transpose_chars(&mut self) -> bool {
         let row = self.point.row;
         let len = self.lines[row].len();
@@ -1754,7 +1784,6 @@ impl Buffer {
         true
     }
 
-    /// Apply a case operation to the active region, or to the word after point.
     pub fn transform_case(&mut self, op: CaseOp) -> bool {
         let (start, end) = if let Some(r) = self.region() {
             r
@@ -1796,8 +1825,6 @@ impl Buffer {
         removed
     }
 
-    // --------------------------------------------------- lines and sentences
-
     fn is_hspace(c: char) -> bool {
         c == ' ' || c == '\t'
     }
@@ -1810,7 +1837,6 @@ impl Buffer {
         matches!(c, '.' | '!' | '?')
     }
 
-    /// Closing symbols that may follow sentence-ending punctuation.
     fn is_closing_symbol(c: char) -> bool {
         matches!(
             c,
@@ -1822,9 +1848,6 @@ impl Buffer {
         a == b || a.to_lowercase().eq(b.to_lowercase())
     }
 
-    /// The first and last row of the paragraph containing or following `p`.
-    /// A paragraph is a run of consecutive non-blank lines; blank lines do
-    /// not belong to any paragraph.
     pub fn paragraph_bounds(&self, p: Point) -> Option<(usize, usize)> {
         if !Self::is_blank_line(&self.lines[p.row]) {
             let mut first = p.row;
@@ -1852,7 +1875,6 @@ impl Buffer {
         }
     }
 
-    /// The first non-blank character of the paragraph's first line.
     fn paragraph_text_start(&self, first: usize) -> Point {
         let line = &self.lines[first];
         let col = line
@@ -1862,9 +1884,6 @@ impl Buffer {
         Point::new(first, col)
     }
 
-    /// After a sentence end at (`row`, `col`), skip the whitespace run
-    /// (including line breaks inside the paragraph) and return the start of
-    /// the next sentence.
     fn after_sentence_end(&self, row: usize, mut col: usize, last: usize) -> Point {
         let mut row = row;
         loop {
@@ -1883,10 +1902,6 @@ impl Buffer {
         }
     }
 
-    /// The start of the sentence after `from`: sentence ends are `.` `!` `?`
-    /// (plus closing symbols) followed by whitespace or the end of a line.
-    /// Paragraph boundaries end sentences too; without one, the paragraph
-    /// end is returned.
     pub fn forward_sentence_point(&self, from: Point) -> Point {
         let Some((first, last)) = self.paragraph_bounds(from) else {
             let row = self.lines.len() - 1;
@@ -1910,8 +1925,6 @@ impl Buffer {
                         end += 1;
                     }
                     if end < line.len() && !Self::is_hspace(line[end]) {
-                        // Not followed by whitespace or EOL: not a sentence
-                        // end (e.g. "end.stop").
                         col = end;
                         continue;
                     }
@@ -1928,9 +1941,6 @@ impl Buffer {
         }
     }
 
-    /// The start of the sentence containing `from`.  If `from` already sits
-    /// at a sentence start, the previous sentence start is returned; without
-    /// one, the paragraph start.
     pub fn backward_sentence_point(&self, from: Point) -> Point {
         let (first, last) = if Self::is_blank_line(&self.lines[from.row]) {
             let mut row = from.row;
@@ -1983,7 +1993,6 @@ impl Buffer {
         self.paragraph_text_start(first)
     }
 
-    /// `M-k`: kill from point to the end of the current sentence.
     pub fn kill_sentence(&mut self, kill_ring: &mut KillRing) -> String {
         let target = self.forward_sentence_point(self.point);
         if target <= self.point {
@@ -1994,13 +2003,9 @@ impl Buffer {
         removed
     }
 
-    /// `M-{` (`backward-paragraph`): move point to the start of the
-    /// paragraph containing point, or to the start of the previous paragraph
-    /// when already there.  A numeric argument moves several paragraphs.
     pub fn move_paragraph_start(&mut self, count: usize) {
         let mut target = self.paragraph_start(self.point);
         for _ in 1..count.max(1) {
-            // Move to the previous paragraph's start.
             let mut row = target.row.saturating_sub(1);
             while row > 0 && Self::is_blank_line(&self.lines[row]) {
                 row -= 1;
@@ -2022,14 +2027,9 @@ impl Buffer {
         self.last_yank = None;
     }
 
-    /// `M-}` (`forward-paragraph`): move point to the end of the paragraph
-    /// containing point, or to the end of the next paragraph when already
-    /// there.  A numeric argument moves several paragraphs.
     pub fn move_paragraph_end(&mut self, count: usize) {
         let mut target = self.paragraph_end(self.point);
         for _ in 1..count.max(1) {
-            // Move to the next paragraph's end: skip the current paragraph's
-            // trailing blank lines, then walk to the end of the next text.
             let mut row = target.row + 1;
             while row < self.lines.len() && Self::is_blank_line(&self.lines[row]) {
                 row += 1;
@@ -2045,19 +2045,11 @@ impl Buffer {
         self.last_yank = None;
     }
 
-    /// The first non-blank character of the paragraph containing `p`.  When
-    /// `p` is already at a paragraph start, the start of the previous
-    /// paragraph is returned so repeated `M-{` walks backwards through the
-    /// buffer.
     fn paragraph_start(&self, p: Point) -> Point {
-        // Find the paragraph containing p (or the next paragraph if p is on
-        // a blank line).
         let (first, _) = match self.paragraph_bounds(p) {
             Some(bounds) => bounds,
             None => return Point::new(0, 0),
         };
-        // If p is on the first line of the paragraph and already at the
-        // first non-blank character, move to the previous paragraph.
         if p.row == first {
             let col = self
                 .lines
@@ -2069,7 +2061,6 @@ impl Buffer {
                 })
                 .unwrap_or(0);
             if p.col == col && p.row > 0 {
-                // Already at the start: move to the previous paragraph.
                 let mut row = p.row - 1;
                 while row > 0 && Self::is_blank_line(&self.lines[row]) {
                     row -= 1;
@@ -2089,12 +2080,7 @@ impl Buffer {
         self.paragraph_text_start(first)
     }
 
-    /// The end of the last line of the paragraph containing `p`.  When `p`
-    /// is already at a paragraph end, the end of the next paragraph is
-    /// returned so repeated `M-}` walks forwards.
     fn paragraph_end(&self, p: Point) -> Point {
-        // Find the paragraph containing p (or the next paragraph if p is on
-        // a blank line).
         let (_, last) = match self.paragraph_bounds(p) {
             Some(bounds) => bounds,
             None => {
@@ -2102,12 +2088,9 @@ impl Buffer {
                 return Point::new(row, self.lines[row].len());
             }
         };
-        // If p is on the last line of the paragraph and already at the end,
-        // move to the next paragraph.
         if p.row == last {
             let col = self.lines[p.row].len();
             if p.col == col && p.row + 1 < self.lines.len() {
-                // Already at the end: move to the next paragraph.
                 let mut row = p.row + 1;
                 while row < self.lines.len() && Self::is_blank_line(&self.lines[row]) {
                     row += 1;
@@ -2121,8 +2104,6 @@ impl Buffer {
         Point::new(last, self.lines[last].len())
     }
 
-    /// `M-t`: exchange the current line with the previous one, leaving point
-    /// where it was.
     pub fn transpose_lines(&mut self) -> bool {
         let row = self.point.row;
         if row == 0 {
@@ -2138,10 +2119,6 @@ impl Buffer {
         true
     }
 
-    /// `M-^` (`delete-indentation`): join the current line to the previous
-    /// one, deleting the newline and the indentation, and leaving one space
-    /// at the join unless it sits at a line boundary or next to a bracket.
-    /// Repeatedly joins across blank lines, as Emacs does.
     pub fn join_line(&mut self) -> bool {
         let mut row = self.point.row;
         let mut joined = false;
@@ -2176,7 +2153,6 @@ impl Buffer {
             self.point = Point::new(row - 1, join_col + usize::from(space));
             joined = true;
             if join_col > 0 {
-                // The character before point is no longer a newline.
                 break;
             }
             row -= 1;
@@ -2185,8 +2161,6 @@ impl Buffer {
         joined
     }
 
-    /// `C-M-o` (`split-line`): split the current line after point (skipping
-    /// trailing whitespace); the new line is indented to the split column.
     pub fn split_line(&mut self) {
         let row = self.point.row;
         let line = &self.lines[row];
@@ -2205,9 +2179,6 @@ impl Buffer {
         self.goal_col = None;
     }
 
-    /// `C-x C-o` (`delete-blank-lines`): on a non-blank line delete the blank
-    /// lines after it; on a blank line collapse the surrounding run to the
-    /// current line, or delete an isolated blank line entirely.
     pub fn delete_blank_lines(&mut self) -> bool {
         let row = self.point.row;
         if !Self::is_blank_line(&self.lines[row]) {
@@ -2234,7 +2205,6 @@ impl Buffer {
             last += 1;
         }
         if start == last {
-            // Isolated blank line: delete it, joining the neighbours.
             let old = vec![self.lines[start].clone()];
             self.lines.remove(start);
             self.record(start, old, 1);
@@ -2244,7 +2214,6 @@ impl Buffer {
                 Point::new(start - 1, self.lines[start - 1].len())
             };
         } else {
-            // Collapse the run to the current line.
             let removed_before = row - start;
             if removed_before > 0 {
                 let old = self.lines[start..row].to_vec();
@@ -2264,8 +2233,6 @@ impl Buffer {
         true
     }
 
-    /// `C-x TAB` (`indent-rigidly`): shift the region (or the current line)
-    /// by `delta` columns.  Blank lines are left alone when shifting right.
     pub fn indent_rigidly(&mut self, start: Point, end: Point, delta: isize) {
         let (start, end) = if start <= end {
             (start, end)
@@ -2304,9 +2271,6 @@ impl Buffer {
         self.goal_col = None;
     }
 
-    /// `C-M-\` (`indent-region`): re-indent each line to the indentation of
-    /// the line above it, emacette's auto-indent model.  The first line keeps
-    /// its own indentation.
     pub fn indent_region(&mut self, start: Point, end: Point) -> usize {
         let (start, end) = if start <= end {
             (start, end)
@@ -2338,8 +2302,6 @@ impl Buffer {
         changed
     }
 
-    /// `M-h` (`mark-paragraph`): point at the paragraph start, mark at the
-    /// paragraph end.
     pub fn mark_paragraph(&mut self) -> bool {
         let Some((first, last)) = self.paragraph_bounds(self.point) else {
             return false;
@@ -2351,7 +2313,6 @@ impl Buffer {
         true
     }
 
-    /// `C-M-@` (`mark-word`): set the mark one word forward from point.
     pub fn mark_word(&mut self) -> bool {
         let end = self.word_forward_point();
         if end == self.point {
@@ -2361,8 +2322,6 @@ impl Buffer {
         true
     }
 
-    /// `M-z` (`zap-to-char`): kill from point through the `n`th occurrence of
-    /// `c`, case-insensitively when `fold` is set.
     pub fn zap_to_char(&mut self, c: char, fold: bool, n: usize, kill_ring: &mut KillRing) -> bool {
         let n = n.max(1);
         let mut count = 0;
@@ -2398,9 +2357,6 @@ impl Buffer {
         true
     }
 
-    /// `M-=` (`count-words`): lines, sentences, words, and characters in the
-    /// region (or the whole buffer).  Sentence counting is a heuristic:
-    /// `.` `!` `?` plus closing symbols followed by whitespace or EOL.
     pub fn word_stats(&self, range: Option<(Point, Point)>) -> (usize, usize, usize, usize) {
         let last_row = self.lines.len() - 1;
         let last_col = self.lines[last_row].len();
@@ -2429,7 +2385,7 @@ impl Buffer {
             };
             chars += to.saturating_sub(from);
             if row > start.row {
-                chars += 1; // the newline before this line
+                chars += 1;
             }
             let mut in_word = false;
             let mut col = from;
@@ -2465,7 +2421,6 @@ impl Buffer {
         (lines, sentences, words, chars)
     }
 
-    /// Number of lines that contain only whitespace or comments.
     pub fn is_effectively_empty(&self, comment_prefix: &str) -> bool {
         self.lines.iter().all(|line| {
             let trimmed: String = line
@@ -2483,33 +2438,21 @@ fn clamp_point(p: Point, lines: &[Line]) -> Point {
     Point::new(row, p.col.min(lines[row].len()))
 }
 
-/// Write `bytes` to `path` atomically.
-///
-/// The data goes to a temporary file in the same directory and is renamed
-/// over the target, so a crash, a full disk, or a killed process leaves the
-/// original file intact instead of truncated.  The target's permissions are
-/// kept.  Saving through a symlink updates the linked file, not the link.
 fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = fs::canonicalize(path)?;
             let meta = fs::metadata(&target)?;
             if !meta.file_type().is_file() {
-                // A link to a device or FIFO: write through both.
                 return fs::write(path, bytes);
             }
-            // Renaming over a read-only file must not bypass its mode.
             fs::OpenOptions::new().write(true).open(&target)?;
             target
         }
         Ok(meta) if !meta.file_type().is_file() => {
-            // Devices, FIFOs and sockets: renaming over them would replace
-            // them with a regular file, so write through them instead.
             return fs::write(path, bytes);
         }
         Ok(_) => {
-            // Match the permission a plain write would need: renaming over a
-            // read-only file must not bypass its mode.
             fs::OpenOptions::new().write(true).open(path)?;
             path.to_path_buf()
         }
@@ -2518,8 +2461,6 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     };
     match write_atomic(&target, bytes) {
         Ok(()) => Ok(()),
-        // A writable file in a read-only directory can still be written in
-        // place even though the temporary file cannot be created.
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
         Err(e) => Err(e),
     }
@@ -2574,7 +2515,6 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp_path);
         return Err(e);
     }
-    // Keep the target's permissions; new files keep the umask default.
     if let Ok(meta) = fs::metadata(target) {
         let _ = fs::set_permissions(&temp_path, meta.permissions());
     }
@@ -2584,7 +2524,6 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        // Make the rename itself durable.
         if let Ok(dir_file) = fs::File::open(dir) {
             let _ = dir_file.sync_all();
         }
@@ -2621,7 +2560,6 @@ fn apply_case(text: &str, op: CaseOp) -> String {
     }
 }
 
-/// One rendered dired row: `mark permissions size mtime name/`.
 fn dired_row(mark: char, name: &str, is_dir: bool, meta: Option<&fs::Metadata>) -> String {
     let (perms, size, mtime) = match meta {
         Some(meta) => (
@@ -2639,7 +2577,6 @@ fn dired_row(mark: char, name: &str, is_dir: bool, meta: Option<&fs::Metadata>) 
     format!("{mark} {perms} {size:>7} {mtime:<16} {name}{slash}")
 }
 
-/// `-rwxr-xr-x`-style permissions, without setuid/sticky bits.
 #[cfg(unix)]
 fn mode_string(is_dir: bool, permissions: &fs::Permissions) -> String {
     let mode = permissions.mode();
@@ -2663,7 +2600,6 @@ fn mode_string(is_dir: bool, _permissions: &fs::Permissions) -> String {
     }
 }
 
-/// UTC mtime as `YYYY-MM-DD HH:MM`; std has no local-time conversion.
 fn timestamp_string(modified: io::Result<std::time::SystemTime>) -> String {
     let secs = modified
         .ok()
@@ -2680,7 +2616,6 @@ fn timestamp_string(modified: io::Result<std::time::SystemTime>) -> String {
     )
 }
 
-/// Days since the Unix epoch to a civil date (Howard Hinnant's algorithm).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -2853,11 +2788,8 @@ mod tests {
         buf.point = Point::new(0, 2);
         buf.move_vertical(1);
         assert_eq!(buf.point, Point::new(1, 2));
-        // There is no line below the last one, so point moves to its end;
-        // this is what lets a region cover the final line.
         buf.move_vertical(1);
         assert_eq!(buf.point, Point::new(1, 4));
-        // The goal column survives the fallback, as in Emacs.
         buf.move_vertical(-1);
         assert_eq!(buf.point, Point::new(0, 2));
     }
@@ -2946,7 +2878,6 @@ mod tests {
             buf.point_mark_range(),
             Some((Point::new(0, 1), Point::new(0, 4)))
         );
-        // Explicit region commands still honour a mark that is only set.
         assert_eq!(buf.copy_region(&mut kill_ring), "bcd");
         assert!(buf.region().is_none());
         assert_eq!(buf.kill_region(&mut kill_ring), "bcd");
@@ -3159,9 +3090,9 @@ mod tests {
     #[test]
     fn set_mark_fills_the_mark_ring_and_pop_mark_cycles() {
         let mut buf = buffer("aaa\nbbb\nccc");
-        buf.set_mark(); // (0, 0)
+        buf.set_mark();
         buf.set_point(Point::new(2, 0));
-        buf.set_mark(); // (2, 0); ring: [(0, 0), (2, 0)]
+        buf.set_mark();
         assert_eq!(buf.pop_mark(), Some(Point::new(2, 0)));
         assert_eq!(buf.point, Point::new(2, 0));
         assert_eq!(buf.pop_mark(), Some(Point::new(0, 0)), "pop cycles");
@@ -3173,7 +3104,6 @@ mod tests {
         let mut buf = buffer("abc");
         buf.set_mark();
         buf.set_mark();
-        // The ring holds one entry, and popping cycles through it.
         assert_eq!(buf.pop_mark(), Some(Point::new(0, 0)));
         assert_eq!(buf.pop_mark(), Some(Point::new(0, 0)));
     }
@@ -3203,7 +3133,6 @@ mod tests {
         let mut ring = KillRing::default();
         let removed = buf.kill_lines(2, &mut ring);
         assert_eq!(removed, "\nbbb\n");
-        // Killing the newlines joins the lines around them.
         assert_eq!(buf.text(), "aaaccc");
 
         let mut buf = buffer("aaa\nbbb");
@@ -3268,9 +3197,6 @@ mod tests {
 
     #[test]
     fn undo_all_then_redo_all_round_trips() {
-        // Deterministic pseudo-random editing, then undo everything and
-        // redo everything.  This exercises the patch bookkeeping across
-        // line splits and joins.
         let original = "alpha\nbeta\ngamma\n";
         let mut buf = Buffer::from_text(original, None);
         let mut kill_ring = KillRing::default();
@@ -3355,6 +3281,117 @@ mod tests {
     }
 
     #[test]
+    fn undo_tree_rows_lay_the_tree_out_depth_first() {
+        let mut buf = buffer("");
+        type_text(&mut buf, "ab");
+        buf.begin_command();
+        buf.insert_char('c');
+        buf.end_command(None);
+        assert!(buf.undo());
+        type_text(&mut buf, "d");
+        let rows = buf.undo_tree_rows();
+        let ids: Vec<usize> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![0, 1, 2, 3]);
+        assert_eq!(rows[0].depth, 0);
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[2].depth, 2);
+        assert_eq!(rows[3].depth, 2);
+        assert_eq!(rows[2].rails, vec![true]);
+        assert_eq!(rows[3].rails, vec![false]);
+        assert!(rows[3].current);
+        assert!(!rows[2].current);
+        assert!(rows[3].last);
+        assert!(rows[1].last);
+        assert!(!rows[2].last);
+    }
+
+    #[test]
+    fn undo_tree_summary_describes_each_group() {
+        let mut buf = buffer("");
+        type_text(&mut buf, "ab");
+        assert_eq!(buf.undo_tree_summary(0), "root");
+        assert_eq!(buf.undo_tree_summary(1), "insert +2 -0");
+        buf.begin_command();
+        buf.delete_backward();
+        buf.end_command(None);
+        assert_eq!(buf.undo_tree_summary(2), "delete +0 -1");
+    }
+
+    #[test]
+    fn goto_undo_node_moves_across_branches() {
+        let mut buf = buffer("");
+        type_text(&mut buf, "ab");
+        buf.begin_command();
+        buf.insert_char('c');
+        buf.end_command(None);
+        assert!(buf.undo());
+        buf.begin_command();
+        buf.insert_char('e');
+        buf.end_command(None);
+        assert_eq!(buf.text(), "abe");
+        assert!(buf.goto_undo_node(2));
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(buf.current, 2);
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "abe");
+        assert!(buf.goto_undo_node(0));
+        assert_eq!(buf.text(), "");
+        assert!(buf.goto_undo_node(3));
+        assert_eq!(buf.text(), "abe");
+        assert!(!buf.goto_undo_node(3));
+        assert!(!buf.goto_undo_node(99));
+    }
+
+    #[test]
+    fn goto_undo_node_restores_the_recorded_point() {
+        let mut buf = buffer("hello");
+        buf.point = Point::new(0, 2);
+        type_text(&mut buf, "XY");
+        buf.set_point(Point::new(0, 0));
+        buf.begin_command();
+        buf.insert_char('Z');
+        buf.end_command(None);
+        assert!(buf.undo());
+        assert_eq!(buf.point, Point::new(0, 0));
+        assert!(buf.goto_undo_node(2));
+        assert_eq!(buf.point, Point::new(0, 1));
+    }
+
+    #[test]
+    fn undo_tree_parent_and_children_follow_the_listing() {
+        let mut buf = buffer("");
+        type_text(&mut buf, "ab");
+        buf.begin_command();
+        buf.insert_char('c');
+        buf.end_command(None);
+        assert!(buf.undo());
+        type_text(&mut buf, "d");
+        let rows = buf.undo_tree_rows();
+        let ids: Vec<usize> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![0, 1, 2, 3]);
+        let parents: Vec<Option<usize>> = ids
+            .iter()
+            .map(|&id| {
+                buf.undo_tree_parent_id(id)
+                    .and_then(|parent| ids.iter().position(|&other| other == parent))
+            })
+            .collect();
+        assert_eq!(parents, vec![None, Some(0), Some(1), Some(1)]);
+        buf.undo_tree = Some(UndoTreeListing {
+            rows: ids,
+            parents,
+            source: "s".to_string(),
+        });
+        assert_eq!(buf.undo_tree_parent(0), None);
+        assert_eq!(buf.undo_tree_parent(1), Some(0));
+        assert_eq!(buf.undo_tree_parent(3), Some(1));
+        assert_eq!(buf.undo_tree_children(0), vec![1]);
+        assert_eq!(buf.undo_tree_children(1), vec![2, 3]);
+        assert_eq!(buf.undo_tree_children(2), Vec::<usize>::new());
+        assert_eq!(buf.undo_tree_children(9), Vec::<usize>::new());
+    }
+
+    #[test]
     fn undo_tree_persists_across_save_and_open() {
         let dir = save_test_dir("undo-persist");
         let path = dir.join("note.txt");
@@ -3410,8 +3447,6 @@ mod tests {
         let mut buf = buffer("foo bar");
         buf.point = Point::new(0, 4);
         buf.split_line();
-        // The split keeps the text before point (including its spacing) on
-        // the first line and indents the moved part to the split column.
         assert_eq!(buf.text(), "foo \n    bar");
         assert_eq!(buf.point, Point::new(0, 4));
     }
@@ -3430,7 +3465,6 @@ mod tests {
         buf.point = Point::new(2, 0);
         assert!(buf.delete_blank_lines());
         assert_eq!(buf.text(), "a\n\nb");
-        // The current line survives.
         assert_eq!(buf.point.row, 1);
     }
 
@@ -3479,9 +3513,7 @@ mod tests {
         let buf = buffer("aa\nbb\n\ncc\ndd");
         assert_eq!(buf.paragraph_bounds(Point::new(0, 0)), Some((0, 1)));
         assert_eq!(buf.paragraph_bounds(Point::new(1, 2)), Some((0, 1)));
-        // From a blank line: the paragraph that follows.
         assert_eq!(buf.paragraph_bounds(Point::new(2, 0)), Some((3, 4)));
-        // Trailing blanks have no paragraph after them.
         let buf = buffer("aa\n\n");
         assert_eq!(buf.paragraph_bounds(Point::new(1, 0)), None);
     }
@@ -3511,7 +3543,6 @@ mod tests {
         assert_eq!(buf.forward_sentence_point(buf.point), Point::new(0, 9));
         buf.point = Point::new(0, 9);
         assert_eq!(buf.backward_sentence_point(buf.point), Point::new(0, 0));
-        // From the middle of a sentence, backward finds its start.
         buf.point = Point::new(0, 12);
         assert_eq!(buf.backward_sentence_point(buf.point), Point::new(0, 9));
 
@@ -3535,19 +3566,16 @@ mod tests {
         assert_eq!(buf.text(), "say orld");
         assert_eq!(ring.current(), Some("hello w"));
 
-        // Case-insensitive for lower-case input.
         let mut buf = buffer("say Hello World");
         buf.point = Point::new(0, 4);
         assert!(buf.zap_to_char('w', true, 1, &mut ring));
         assert_eq!(buf.text(), "say orld");
 
-        // The nth occurrence.
         let mut buf = buffer("one two two two");
         buf.point = Point::new(0, 0);
         assert!(buf.zap_to_char('t', false, 3, &mut ring));
         assert_eq!(buf.text(), "wo");
 
-        // Not found.
         let mut buf = buffer("abc");
         assert!(!buf.zap_to_char('z', false, 1, &mut ring));
         assert_eq!(buf.text(), "abc");

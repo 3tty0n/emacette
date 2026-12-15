@@ -1,5 +1,3 @@
-//! emacette: a tiny Emacs-flavoured terminal editor.
-
 pub mod buffer;
 pub mod completion;
 pub mod config;

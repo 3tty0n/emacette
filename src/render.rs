@@ -1,10 +1,3 @@
-//! Rendering: turns editor state into ANSI escape sequences.
-//!
-//! Frames are rendered incrementally.  The previous frame's rows are kept and
-//! only rows whose contents actually changed are written to the terminal, so
-//! moving the cursor does not repaint the whole screen.  This matters a lot
-//! over SSH or inside tmux.
-
 use std::fmt::Write as _;
 
 use crate::editor::Editor;
@@ -23,8 +16,6 @@ pub struct Frame {
     pub cursor: Option<(u16, u16)>,
 }
 
-/// A styled block of cells drawn over the buffer text, used for the editor
-/// completion popup.
 struct CompletionPopup {
     x: usize,
     y: usize,
@@ -33,8 +24,6 @@ struct CompletionPopup {
 }
 
 impl CompletionPopup {
-    /// The popup row that covers `row`, if any. `start` is relative to the
-    /// text body (the gutter is drawn separately).
     fn overlay_for(&self, row: usize, gutter: usize) -> Option<LineOverlay<'_>> {
         let index = row.checked_sub(self.y)?;
         let content = self.rows.get(index)?;
@@ -53,7 +42,6 @@ struct LineOverlay<'a> {
     width: usize,
 }
 
-/// Stateful renderer that remembers the previous frame.
 pub struct Renderer {
     rows: Vec<String>,
     width: usize,
@@ -79,7 +67,6 @@ impl Renderer {
         }
     }
 
-    /// Force the next frame to repaint every row (e.g. after C-l).
     pub fn invalidate(&mut self) {
         self.rows.clear();
     }
@@ -93,8 +80,6 @@ impl Renderer {
         let (completion_rows, diagnostic_rows, menu_rows) = if editor.overlay.is_some() {
             (0, 0, 0)
         } else {
-            // Minibuffer candidates keep the list above the mode line.
-            // Editor completion is drawn as a popup at point instead.
             let completion = if editor.minibuffer.is_some() {
                 editor.completion_menu_count().min(6)
             } else {
@@ -118,8 +103,6 @@ impl Renderer {
             editor.needs_redraw = false;
         }
 
-        // The bottom two rows are the mode line and the echo area.  On a
-        // terminal with fewer than three rows there is no text area.
         let body_rows = height
             .saturating_sub(2)
             .saturating_sub(menu_rows)
@@ -136,8 +119,6 @@ impl Renderer {
             editor.view.tab_rows = tab_rows;
             editor.view.ensure_visible(&editor.buffer);
 
-            // The completion popup is anchored to the cursor's screen cell,
-            // so compute the cursor before building the text rows.
             let body_cursor = buffer_cursor(editor);
             let gutter = editor.view.gutter(editor.buffer.line_count());
             let popup = if editor.minibuffer.is_none() {
@@ -181,11 +162,8 @@ impl Renderer {
 
         if full {
             if !self.rows.is_empty() {
-                // Resize or forced redraw: clear any leftovers first.
                 out.push_str("\x1b[2J");
             }
-            // Hide the cursor and ask capable terminals to apply the frame
-            // atomically (DEC private mode 2026, "synchronized update").
             out.push_str("\x1b[?25l\x1b[?2026h");
             for (index, row) in rows.iter().enumerate() {
                 let _ = write!(out, "\x1b[{};1H", index + 1);
@@ -237,7 +215,6 @@ impl Renderer {
     }
 }
 
-/// Convenience wrapper for tests and one-shot rendering.
 pub fn render(editor: &mut Editor, width: usize, height: usize) -> Frame {
     Renderer::new().render(editor, width, height)
 }
@@ -339,7 +316,6 @@ fn compose_layout(
     }
 }
 
-/// Render one window using the tab state currently loaded in `editor`.
 fn render_window_rows(
     editor: &mut Editor,
     id: usize,
@@ -391,8 +367,6 @@ fn render_split(
         .map(|(_, rect)| *rect)
         .unwrap_or(root);
 
-    // Give the active window its real dimensions before computing the
-    // cursor and the completion popup.
     {
         let mut view = editor.windows.window(active).view;
         view.width = active_rect.width;
@@ -421,7 +395,6 @@ fn render_split(
         .any(|(id, _)| editor.windows.window(*id).buffer != active_buffer);
     let mut rendered: Vec<Vec<String>> = vec![Vec::new(); editor.windows.len()];
 
-    // Windows showing the active buffer share the live state.
     for (id, rect) in &plan {
         if editor.windows.window(*id).buffer == active_buffer {
             rendered[*id] = render_window_rows(
@@ -499,7 +472,6 @@ fn separator_col(theme: &Theme) -> String {
     column
 }
 
-/// Display width of a styled row, ignoring SGR escape sequences.
 fn ansi_width(text: &str) -> usize {
     let mut width = 0usize;
     let mut chars = text.chars().peekable();
@@ -520,8 +492,6 @@ fn ansi_width(text: &str) -> usize {
     width
 }
 
-/// Give every pane row the exact width of its rectangle so panes line up when
-/// they are concatenated side by side.
 fn pad_row(mut row: String, width: usize) -> String {
     let used = ansi_width(&row);
     row.push_str("\x1b[0m");
@@ -778,8 +748,6 @@ fn build_wrapped_text_rows(
     rows
 }
 
-/// Highlighted character range on `row`.  Rectangle selections are returned
-/// unclamped so `draw_line` can paint the empty part of short lines.
 fn selection_range(editor: &Editor, row: usize, chars: &[char]) -> Option<(usize, usize)> {
     if let Some(rect) = editor.buffer.rectangle() {
         if row < rect.top || row > rect.bottom {
@@ -801,11 +769,8 @@ fn selection_range(editor: &Editor, row: usize, chars: &[char]) -> Option<(usize
     })
 }
 
-/// Current match and other matches on one row.
 type MatchRanges = (Option<(usize, usize)>, Vec<(usize, usize)>);
 
-/// The current match and the other matches on `row`, used to highlight
-/// isearch and query-replace results (Emacs `lazy-highlight`).
 fn match_ranges(editor: &Editor, row: usize, chars: &[char]) -> MatchRanges {
     if let Some(qr) = editor.query_replace.as_ref() {
         let len = qr.pattern.len();
@@ -875,7 +840,6 @@ fn draw_line(
             idx += 1;
         }
         if col < left && idx < end_idx {
-            // A wide character straddles the left edge: pad and skip it.
             let pad = left - col;
             out.push_str(&" ".repeat(pad));
             body_pos += pad;
@@ -922,8 +886,6 @@ fn draw_line(
                 styled = false;
             }
             if overlay_drawn && char_start < end {
-                // This background character is covered by the popup. Keep
-                // any cells that stick out past its right edge.
                 body_pos = char_end;
                 if char_end > end {
                     out.push_str(&" ".repeat(char_end - end));
@@ -992,8 +954,6 @@ fn draw_line(
             }
         }
         if search.map_or(true, |(from, to)| idx < from || idx >= to) {
-            // Other matches of the running search get a quieter background
-            // than the current match (Emacs `lazy-highlight`).
             if let Some(bg) = theme.search.bg.or(theme.region.bg) {
                 if lazy.iter().any(|(from, to)| idx >= *from && idx < *to) {
                     style = style.with_bg(bg);
@@ -1035,8 +995,6 @@ fn draw_line(
         idx += 1;
     }
 
-    // Rectangle selections can extend past the end of a line.  Paint the
-    // virtual cells so the selection stays visible over empty/short lines.
     if overlay.is_none() && search.is_none() {
         if let Some((from, to)) = region {
             if to > chars.len() && idx >= chars.len() {
@@ -1262,6 +1220,8 @@ fn build_modeline(editor: &Editor) -> String {
         "Dired"
     } else if editor.buffer.is_buffer_list() {
         "List"
+    } else if editor.buffer.is_undo_tree() {
+        "Tree"
     } else {
         editor.mode.name()
     };
@@ -1291,8 +1251,6 @@ fn build_modeline(editor: &Editor) -> String {
     let line = if fits(&full_left, &full_right, width) {
         layout_modeline(&full_left, &full_right, width)
     } else {
-        // Narrow terminal: keep the file name and the cursor position,
-        // dropping the less important pieces first.
         let compact_left = format!(" {name} {star}  {position}");
         let compact_right = format!("{percent}  {flags}{mode} ");
         if fits(&compact_left, &compact_right, width) {
@@ -1321,8 +1279,6 @@ fn fits(left: &str, right: &str, width: usize) -> bool {
     str_width(left) + str_width(right) < width
 }
 
-/// Lay out `left` and `right` on one row of `width` cells, padding or
-/// truncating as needed.
 fn layout_modeline(left: &str, right: &str, width: usize) -> String {
     let left_width = str_width(left);
     let right_width = str_width(right);
@@ -1408,7 +1364,6 @@ fn build_echo(editor: &Editor) -> (String, Option<(u16, u16)>) {
     (row, None)
 }
 
-/// Draw `segments` starting at display column `skip`, never exceeding `width`.
 fn draw_segments(
     out: &mut String,
     segments: &[(String, Style)],
@@ -1469,8 +1424,6 @@ fn build_completion_popup(
     let cursor_row = cursor_y.saturating_sub(1) as usize;
     let cursor_col = cursor_x.saturating_sub(1) as usize;
 
-    // Keep the popup narrow enough to leave the gutter and some context, and
-    // leave room for the border, marker, and padding.
     let allowed_width = editor.view.width.saturating_sub(gutter).min(60);
     if allowed_width < 8 || body_rows < 3 {
         return None;
@@ -1489,8 +1442,6 @@ fn build_completion_popup(
     let below = body_rows.saturating_sub(cursor_row + 1);
     let above = cursor_row;
     let desired_height = content_rows + 2;
-    // Prefer below the cursor, then above it, and finally shrink the list so
-    // the selected line stays visible.
     let (content_rows, y) = if desired_height <= below {
         (content_rows, cursor_row + 1)
     } else if desired_height <= above {
@@ -1803,7 +1754,6 @@ mod tests {
             ed.handle_key(Key::ch(c));
         }
         let frame = render(&mut ed, 40, 10);
-        // The popup floats over the text instead of shrinking the body.
         assert_eq!(ed.view.menu_rows, 0);
         assert_eq!(ed.view.body_height(), 8);
         let plain = strip_ansi(&frame.output);
@@ -1828,7 +1778,6 @@ mod tests {
         let frame = render(&mut ed, 40, 12);
         let plain = strip_ansi(&frame.output);
         assert!(plain.contains("| > alpha"), "{plain:?}");
-        // Point is on the last body row, so the popup has to go above it.
         let (_, y) = frame.cursor.expect("cursor should stay visible");
         assert_eq!(y as usize, 8);
     }
@@ -1887,8 +1836,6 @@ mod tests {
         ed.handle_key(Key::alt('>'));
         let frame = render(&mut ed, 40, 14);
         let plain = strip_ansi(&frame.output);
-        // The active top pane follows point to the end of the buffer while
-        // the inactive bottom pane stays at the beginning.
         assert!(plain.contains("line 30"), "{plain:?}");
         assert!(plain.contains("line 01"), "{plain:?}");
         assert!(plain.contains("line 02"), "{plain:?}");
@@ -1976,8 +1923,6 @@ mod tests {
     #[test]
     fn line_overlay_handles_wide_characters() {
         let chars: Vec<char> = "日本語".chars().collect();
-        // The overlay starts in the middle of the wide 日, so one padding
-        // cell is emitted and the covered 本 leaves one trailing cell.
         assert_eq!(draw_with_overlay(&chars, 1, 2, "XY"), " XY 語");
     }
 
@@ -2037,7 +1982,6 @@ mod tests {
         let frame = render(&mut ed, 40, 8);
         assert!(!frame.output.contains("48;5;237"));
 
-        // A deliberately set mark still highlights the region.
         let mut ed = Editor::from_text("foo bar\nfoo baz", None, Config::default());
         ed.handle_key(Key::ctrl(' '));
         ed.handle_key(Key::ctrl('f'));
@@ -2078,6 +2022,22 @@ mod tests {
         assert!(plain.contains("Fill"));
         assert!(plain.contains("Wrap"));
         assert!(plain.contains("Comp"));
+    }
+
+    #[test]
+    fn undo_tree_listing_renders_with_the_tree_modeline() {
+        let mut ed = Editor::from_text("hello", None, Config::default());
+        ed.handle_key(Key::ch('w'));
+        ed.handle_key(Key::alt('x'));
+        for c in "undo-tree-visualize".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        let frame = render(&mut ed, 60, 8);
+        let plain = strip_ansi(&frame.output);
+        assert!(plain.contains("root"), "the tree rows render");
+        assert!(plain.contains("insert +1 -0"), "the change summary renders");
+        assert!(plain.contains("Tree"), "the modeline says Tree");
     }
 
     #[test]
@@ -2147,7 +2107,6 @@ mod tests {
             truncate_lines: false,
             ..Config::default()
         };
-        // 20 columns minus a one-line gutter (3) leaves 17 text cells.
         let text = "x".repeat(17);
         let mut ed = Editor::from_text(&text, None, config);
         ed.buffer.point = crate::buffer::Point::new(0, 17);
@@ -2207,13 +2166,10 @@ mod tests {
             second.output.len()
         );
 
-        // Moving down changes the highlighted line-number gutter, so two
-        // rows are repainted but the rest is untouched.
         ed.handle_key(Key::ctrl('n'));
         let third = renderer.render(&mut ed, 40, 8);
         assert!(third.output.contains("world"));
 
-        // Nothing changed at all -> no output.
         let fourth = renderer.render(&mut ed, 40, 8);
         assert!(
             fourth.output.is_empty(),
@@ -2292,7 +2248,6 @@ mod tests {
         renderer.render(&mut ed, 40, 8);
         ed.handle_key(Key::ctrl('e'));
         let frame = renderer.render(&mut ed, 40, 8);
-        // Mode line + cursor addressing only.
         assert!(frame.output.len() < 200, "{} bytes", frame.output.len());
         assert!(frame.output.contains("C7"));
     }
@@ -2309,7 +2264,6 @@ mod tests {
         assert_eq!(current, Some((0, 3)));
         assert_eq!(others, vec![(8, 11)]);
 
-        // Without a search, nothing is highlighted.
         let ed = Editor::from_text("foo bar foo\n", None, Config::default());
         let (current, others) = match_ranges(&ed, 0, &chars);
         assert_eq!(current, None);

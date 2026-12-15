@@ -1,5 +1,3 @@
-//! Colour schemes for the syntax highlighter and the UI chrome.
-
 use crate::syntax::{Tok, TOK_COUNT};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,7 +76,6 @@ pub enum ThemeName {
 }
 
 impl ThemeName {
-    /// Every built-in theme, in the order they are listed in the docs.
     pub const ALL: [ThemeName; 11] = [
         ThemeName::Dark,
         ThemeName::Light,
@@ -93,7 +90,6 @@ impl ThemeName {
         ThemeName::TokyoNight,
     ];
 
-    /// Canonical value accepted by the `theme` configuration option.
     pub fn name(self) -> &'static str {
         match self {
             ThemeName::Dark => "dark",
@@ -181,22 +177,22 @@ impl Theme {
 
     pub fn dark() -> Theme {
         let syntax = [
-            Style::fg(81).bold(),       // Keyword
-            Style::fg(114),             // Type
-            Style::fg(179),             // Constant
-            Style::fg(222),             // Function
-            Style::fg(150),             // String
-            Style::fg(244),             // Comment
-            Style::fg(180),             // Number
-            Style::fg(210),             // Operator
-            Style::fg(176),             // Preproc
-            Style::fg(117).bold(),      // Heading
-            Style::fg(223).italic(),    // Emphasis
-            Style::fg(75).underline(),  // Link
-            Style::fg(120).with_bg(22), // DiffAdd
-            Style::fg(210).with_bg(52), // DiffDel
-            Style::fg(81).with_bg(236), // DiffHunk
-            Style::fg(246),             // Meta
+            Style::fg(81).bold(),
+            Style::fg(114),
+            Style::fg(179),
+            Style::fg(222),
+            Style::fg(150),
+            Style::fg(244),
+            Style::fg(180),
+            Style::fg(210),
+            Style::fg(176),
+            Style::fg(117).bold(),
+            Style::fg(223).italic(),
+            Style::fg(75).underline(),
+            Style::fg(120).with_bg(22),
+            Style::fg(210).with_bg(52),
+            Style::fg(81).with_bg(236),
+            Style::fg(246),
         ];
         Theme {
             syntax,
@@ -236,22 +232,22 @@ impl Theme {
 
     pub fn light() -> Theme {
         let syntax = [
-            Style::fg(25).bold(),        // Keyword
-            Style::fg(28),               // Type
-            Style::fg(130),              // Constant
-            Style::fg(160),              // Function
-            Style::fg(28),               // String
-            Style::fg(244),              // Comment
-            Style::fg(94),               // Number
-            Style::fg(90),               // Operator
-            Style::fg(55),               // Preproc
-            Style::fg(25).bold(),        // Heading
-            Style::fg(90).italic(),      // Emphasis
-            Style::fg(26).underline(),   // Link
-            Style::fg(22).with_bg(194),  // DiffAdd
-            Style::fg(124).with_bg(224), // DiffDel
-            Style::fg(25).with_bg(254),  // DiffHunk
-            Style::fg(240),              // Meta
+            Style::fg(25).bold(),
+            Style::fg(28),
+            Style::fg(130),
+            Style::fg(160),
+            Style::fg(28),
+            Style::fg(244),
+            Style::fg(94),
+            Style::fg(90),
+            Style::fg(55),
+            Style::fg(25).bold(),
+            Style::fg(90).italic(),
+            Style::fg(26).underline(),
+            Style::fg(22).with_bg(194),
+            Style::fg(124).with_bg(224),
+            Style::fg(25).with_bg(254),
+            Style::fg(240),
         ];
         Theme {
             syntax,
@@ -291,22 +287,22 @@ impl Theme {
 
     pub fn solarized_dark() -> Theme {
         let syntax = [
-            Style::fg(100).bold(),      // Keyword
-            Style::fg(136),             // Type
-            Style::fg(37),              // Constant
-            Style::fg(32),              // Function
-            Style::fg(37),              // String
-            Style::fg(242),             // Comment
-            Style::fg(37),              // Number
-            Style::fg(100),             // Operator
-            Style::fg(166),             // Preproc
-            Style::fg(32).bold(),       // Heading
-            Style::fg(136).italic(),    // Emphasis
-            Style::fg(32).underline(),  // Link
-            Style::fg(100).with_bg(22), // DiffAdd
-            Style::fg(160).with_bg(52), // DiffDel
-            Style::fg(32).with_bg(235), // DiffHunk
-            Style::fg(242),             // Meta
+            Style::fg(100).bold(),
+            Style::fg(136),
+            Style::fg(37),
+            Style::fg(32),
+            Style::fg(37),
+            Style::fg(242),
+            Style::fg(37),
+            Style::fg(100),
+            Style::fg(166),
+            Style::fg(32).bold(),
+            Style::fg(136).italic(),
+            Style::fg(32).underline(),
+            Style::fg(100).with_bg(22),
+            Style::fg(160).with_bg(52),
+            Style::fg(32).with_bg(235),
+            Style::fg(242),
         ];
         Theme {
             syntax,
@@ -346,22 +342,22 @@ impl Theme {
 
     pub fn solarized_light() -> Theme {
         let syntax = [
-            Style::fg(100).bold(),       // Keyword
-            Style::fg(136),              // Type
-            Style::fg(37),               // Constant
-            Style::fg(32),               // Function
-            Style::fg(37),               // String
-            Style::fg(247),              // Comment
-            Style::fg(37),               // Number
-            Style::fg(100),              // Operator
-            Style::fg(166),              // Preproc
-            Style::fg(32).bold(),        // Heading
-            Style::fg(136).italic(),     // Emphasis
-            Style::fg(32).underline(),   // Link
-            Style::fg(22).with_bg(194),  // DiffAdd
-            Style::fg(124).with_bg(224), // DiffDel
-            Style::fg(32).with_bg(255),  // DiffHunk
-            Style::fg(243),              // Meta
+            Style::fg(100).bold(),
+            Style::fg(136),
+            Style::fg(37),
+            Style::fg(32),
+            Style::fg(37),
+            Style::fg(247),
+            Style::fg(37),
+            Style::fg(100),
+            Style::fg(166),
+            Style::fg(32).bold(),
+            Style::fg(136).italic(),
+            Style::fg(32).underline(),
+            Style::fg(22).with_bg(194),
+            Style::fg(124).with_bg(224),
+            Style::fg(32).with_bg(255),
+            Style::fg(243),
         ];
         Theme {
             syntax,
@@ -401,22 +397,22 @@ impl Theme {
 
     pub fn gruvbox_dark() -> Theme {
         let syntax = [
-            Style::fg(203).bold(),       // Keyword
-            Style::fg(214),              // Type
-            Style::fg(175),              // Constant
-            Style::fg(142),              // Function
-            Style::fg(142),              // String
-            Style::fg(245),              // Comment
-            Style::fg(175),              // Number
-            Style::fg(109),              // Operator
-            Style::fg(208),              // Preproc
-            Style::fg(214).bold(),       // Heading
-            Style::fg(214).italic(),     // Emphasis
-            Style::fg(109).underline(),  // Link
-            Style::fg(142).with_bg(22),  // DiffAdd
-            Style::fg(203).with_bg(52),  // DiffDel
-            Style::fg(109).with_bg(237), // DiffHunk
-            Style::fg(245),              // Meta
+            Style::fg(203).bold(),
+            Style::fg(214),
+            Style::fg(175),
+            Style::fg(142),
+            Style::fg(142),
+            Style::fg(245),
+            Style::fg(175),
+            Style::fg(109),
+            Style::fg(208),
+            Style::fg(214).bold(),
+            Style::fg(214).italic(),
+            Style::fg(109).underline(),
+            Style::fg(142).with_bg(22),
+            Style::fg(203).with_bg(52),
+            Style::fg(109).with_bg(237),
+            Style::fg(245),
         ];
         Theme {
             syntax,
@@ -456,22 +452,22 @@ impl Theme {
 
     pub fn gruvbox_light() -> Theme {
         let syntax = [
-            Style::fg(124).bold(),       // Keyword
-            Style::fg(136),              // Type
-            Style::fg(126),              // Constant
-            Style::fg(100),              // Function
-            Style::fg(100),              // String
-            Style::fg(243),              // Comment
-            Style::fg(126),              // Number
-            Style::fg(24),               // Operator
-            Style::fg(130),              // Preproc
-            Style::fg(136).bold(),       // Heading
-            Style::fg(136).italic(),     // Emphasis
-            Style::fg(24).underline(),   // Link
-            Style::fg(22).with_bg(194),  // DiffAdd
-            Style::fg(124).with_bg(224), // DiffDel
-            Style::fg(24).with_bg(230),  // DiffHunk
-            Style::fg(243),              // Meta
+            Style::fg(124).bold(),
+            Style::fg(136),
+            Style::fg(126),
+            Style::fg(100),
+            Style::fg(100),
+            Style::fg(243),
+            Style::fg(126),
+            Style::fg(24),
+            Style::fg(130),
+            Style::fg(136).bold(),
+            Style::fg(136).italic(),
+            Style::fg(24).underline(),
+            Style::fg(22).with_bg(194),
+            Style::fg(124).with_bg(224),
+            Style::fg(24).with_bg(230),
+            Style::fg(243),
         ];
         Theme {
             syntax,
@@ -511,22 +507,22 @@ impl Theme {
 
     pub fn nord() -> Theme {
         let syntax = [
-            Style::fg(110).bold(),       // Keyword
-            Style::fg(109),              // Type
-            Style::fg(139),              // Constant
-            Style::fg(110),              // Function
-            Style::fg(108),              // String
-            Style::fg(244),              // Comment
-            Style::fg(139),              // Number
-            Style::fg(110),              // Operator
-            Style::fg(173),              // Preproc
-            Style::fg(110).bold(),       // Heading
-            Style::fg(139).italic(),     // Emphasis
-            Style::fg(110).underline(),  // Link
-            Style::fg(108).with_bg(22),  // DiffAdd
-            Style::fg(167).with_bg(52),  // DiffDel
-            Style::fg(110).with_bg(238), // DiffHunk
-            Style::fg(244),              // Meta
+            Style::fg(110).bold(),
+            Style::fg(109),
+            Style::fg(139),
+            Style::fg(110),
+            Style::fg(108),
+            Style::fg(244),
+            Style::fg(139),
+            Style::fg(110),
+            Style::fg(173),
+            Style::fg(110).bold(),
+            Style::fg(139).italic(),
+            Style::fg(110).underline(),
+            Style::fg(108).with_bg(22),
+            Style::fg(167).with_bg(52),
+            Style::fg(110).with_bg(238),
+            Style::fg(244),
         ];
         Theme {
             syntax,
@@ -566,22 +562,22 @@ impl Theme {
 
     pub fn dracula() -> Theme {
         let syntax = [
-            Style::fg(212).bold(),       // Keyword
-            Style::fg(117),              // Type
-            Style::fg(141),              // Constant
-            Style::fg(84),               // Function
-            Style::fg(228),              // String
-            Style::fg(61),               // Comment
-            Style::fg(141),              // Number
-            Style::fg(212),              // Operator
-            Style::fg(215),              // Preproc
-            Style::fg(212).bold(),       // Heading
-            Style::fg(228).italic(),     // Emphasis
-            Style::fg(117).underline(),  // Link
-            Style::fg(84).with_bg(22),   // DiffAdd
-            Style::fg(203).with_bg(52),  // DiffDel
-            Style::fg(117).with_bg(239), // DiffHunk
-            Style::fg(61),               // Meta
+            Style::fg(212).bold(),
+            Style::fg(117),
+            Style::fg(141),
+            Style::fg(84),
+            Style::fg(228),
+            Style::fg(61),
+            Style::fg(141),
+            Style::fg(212),
+            Style::fg(215),
+            Style::fg(212).bold(),
+            Style::fg(228).italic(),
+            Style::fg(117).underline(),
+            Style::fg(84).with_bg(22),
+            Style::fg(203).with_bg(52),
+            Style::fg(117).with_bg(239),
+            Style::fg(61),
         ];
         Theme {
             syntax,
@@ -621,22 +617,22 @@ impl Theme {
 
     pub fn monokai() -> Theme {
         let syntax = [
-            Style::fg(197).bold(),      // Keyword
-            Style::fg(81),              // Type
-            Style::fg(141),             // Constant
-            Style::fg(148),             // Function
-            Style::fg(186),             // String
-            Style::fg(242),             // Comment
-            Style::fg(141),             // Number
-            Style::fg(197),             // Operator
-            Style::fg(208),             // Preproc
-            Style::fg(197).bold(),      // Heading
-            Style::fg(186).italic(),    // Emphasis
-            Style::fg(81).underline(),  // Link
-            Style::fg(148).with_bg(22), // DiffAdd
-            Style::fg(197).with_bg(52), // DiffDel
-            Style::fg(81).with_bg(236), // DiffHunk
-            Style::fg(242),             // Meta
+            Style::fg(197).bold(),
+            Style::fg(81),
+            Style::fg(141),
+            Style::fg(148),
+            Style::fg(186),
+            Style::fg(242),
+            Style::fg(141),
+            Style::fg(197),
+            Style::fg(208),
+            Style::fg(197).bold(),
+            Style::fg(186).italic(),
+            Style::fg(81).underline(),
+            Style::fg(148).with_bg(22),
+            Style::fg(197).with_bg(52),
+            Style::fg(81).with_bg(236),
+            Style::fg(242),
         ];
         Theme {
             syntax,
@@ -676,22 +672,22 @@ impl Theme {
 
     pub fn one_dark() -> Theme {
         let syntax = [
-            Style::fg(176).bold(),      // Keyword
-            Style::fg(73),              // Type
-            Style::fg(180),             // Constant
-            Style::fg(75),              // Function
-            Style::fg(108),             // String
-            Style::fg(241),             // Comment
-            Style::fg(180),             // Number
-            Style::fg(73),              // Operator
-            Style::fg(176),             // Preproc
-            Style::fg(75).bold(),       // Heading
-            Style::fg(180).italic(),    // Emphasis
-            Style::fg(75).underline(),  // Link
-            Style::fg(108).with_bg(22), // DiffAdd
-            Style::fg(168).with_bg(52), // DiffDel
-            Style::fg(75).with_bg(236), // DiffHunk
-            Style::fg(241),             // Meta
+            Style::fg(176).bold(),
+            Style::fg(73),
+            Style::fg(180),
+            Style::fg(75),
+            Style::fg(108),
+            Style::fg(241),
+            Style::fg(180),
+            Style::fg(73),
+            Style::fg(176),
+            Style::fg(75).bold(),
+            Style::fg(180).italic(),
+            Style::fg(75).underline(),
+            Style::fg(108).with_bg(22),
+            Style::fg(168).with_bg(52),
+            Style::fg(75).with_bg(236),
+            Style::fg(241),
         ];
         Theme {
             syntax,
@@ -731,22 +727,22 @@ impl Theme {
 
     pub fn tokyo_night() -> Theme {
         let syntax = [
-            Style::fg(141).bold(),       // Keyword
-            Style::fg(117),              // Type
-            Style::fg(215),              // Constant
-            Style::fg(111),              // Function
-            Style::fg(149),              // String
-            Style::fg(60),               // Comment
-            Style::fg(215),              // Number
-            Style::fg(111),              // Operator
-            Style::fg(204),              // Preproc
-            Style::fg(111).bold(),       // Heading
-            Style::fg(179).italic(),     // Emphasis
-            Style::fg(111).underline(),  // Link
-            Style::fg(149).with_bg(22),  // DiffAdd
-            Style::fg(204).with_bg(52),  // DiffDel
-            Style::fg(111).with_bg(236), // DiffHunk
-            Style::fg(60),               // Meta
+            Style::fg(141).bold(),
+            Style::fg(117),
+            Style::fg(215),
+            Style::fg(111),
+            Style::fg(149),
+            Style::fg(60),
+            Style::fg(215),
+            Style::fg(111),
+            Style::fg(204),
+            Style::fg(111).bold(),
+            Style::fg(179).italic(),
+            Style::fg(111).underline(),
+            Style::fg(149).with_bg(22),
+            Style::fg(204).with_bg(52),
+            Style::fg(111).with_bg(236),
+            Style::fg(60),
         ];
         Theme {
             syntax,

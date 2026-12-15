@@ -1,5 +1,3 @@
-//! Incremental search helpers.
-
 use crate::buffer::{Line, Point};
 
 #[derive(Clone, Debug)]
@@ -9,14 +7,10 @@ pub struct SearchState {
     pub dir: i32,
     pub current: Option<Point>,
     pub wrapped: bool,
-    /// Explicit case-folding toggle (`M-c` during isearch).  `None` uses the
-    /// smart default: case-insensitive unless the query has uppercase
-    /// characters.
     pub case: Option<bool>,
 }
 
 impl SearchState {
-    /// Whether matching currently ignores case.
     pub fn fold(&self) -> bool {
         self.case
             .unwrap_or_else(|| !self.query.iter().any(|c| c.is_uppercase()))
@@ -27,8 +21,6 @@ impl SearchState {
     }
 }
 
-/// Every match position of `needle` in `line`, including overlapping ones.
-/// Used to highlight the other matches while searching (lazy highlight).
 pub fn all_in_line(line: &[char], needle: &[char], fold: bool) -> Vec<usize> {
     let mut out = Vec::new();
     if needle.is_empty() {
@@ -87,7 +79,6 @@ pub fn find_forward(lines: &[Line], needle: &[char], from: Point, fold: bool) ->
     None
 }
 
-/// Last match strictly before `from`.
 pub fn find_backward(lines: &[Line], needle: &[char], from: Point, fold: bool) -> Option<Point> {
     if needle.is_empty() || lines.is_empty() {
         return None;

@@ -43,7 +43,7 @@ and are not unsaved changes, so quitting a marked listing does not prompt.
 
 ## Completion interaction
 
-In the `find-file` prompt, `TAB` cycles the entries of the current directory,
-and `./` and `../` are offered when browsing a directory so you can move up
-from the menu (see [Completion](completion.md)). Accepting a directory with
-`RET` opens its dired listing.
+In the `find-file` prompt, `TAB` cycles the matches under the typed directory
+breadth-first, `./` and `../` are offered when browsing a directory so you can
+move up from the menu (see [Completion](completion.md)), and `RET` opens the
+highlighted candidate; a directory with no match opens its dired listing.

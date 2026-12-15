@@ -1,15 +1,3 @@
-//! Optional user configuration.
-//!
-//! A simple `key = value` file is read from
-//! `$EMACETTE_CONFIG`, `$XDG_CONFIG_HOME/emacette/config`, or
-//! `~/.config/emacette/config`. The legacy `$NANO_EMACS_CONFIG` environment
-//! variable is still accepted, but `~/.config/nano-emacs/config` is not read.
-//! Unknown keys are ignored, so the file can grow without breaking older
-//! builds.
-//!
-//! Values outside a section are the defaults for every language. A section
-//! such as `[rust]` overrides only that language.
-
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -18,7 +6,6 @@ use std::path::PathBuf;
 use crate::syntax::Lang;
 use crate::theme::ThemeName;
 
-/// Per-language overrides. `None` means "inherit the global value".
 #[derive(Clone, Debug, Default)]
 pub struct LanguageConfig {
     pub tab_width: Option<usize>,
@@ -39,7 +26,6 @@ pub struct LanguageConfig {
     pub lsp_language_id: Option<String>,
 }
 
-/// Fully resolved settings for the current language.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub tab_width: usize,
@@ -66,37 +52,21 @@ pub struct Config {
     pub line_numbers: bool,
     pub highlight_trailing_ws: bool,
     pub auto_indent: bool,
-    /// Break typed text at `fill_column` (Emacs `auto-fill-mode`).
     pub auto_fill: bool,
-    /// Column at which auto-fill breaks lines.
     pub fill_column: usize,
-    /// Truncate long lines and scroll horizontally instead of wrapping them.
     pub truncate_lines: bool,
-    /// Show word-completion candidates while typing in the editor.
-    /// Unless explicitly configured, programming-language modes enable this
-    /// automatically.
     pub editor_completion: bool,
-    /// True when `editor_completion` came from the config file.
     pub editor_completion_explicit: bool,
-    /// Insert matching delimiters and skip/delete pairs while typing.
     pub auto_pairs: bool,
-    /// Highlight misspelled words in prose modes.
     pub spell_check: bool,
-    /// Optional path to a word list or hunspell `.dic` file.
     pub spell_dictionary: Option<String>,
-    /// Global line-comment prefix. When unset, use the language default.
     pub comment_start: Option<String>,
-    /// Highlight LSP diagnostics inline.
     pub diagnostics_inline: bool,
-    /// Show LSP diagnostics for the current line in a popup.
     pub diagnostics_popup: bool,
-    /// Default LSP command line; sections can override or disable it.
     pub lsp_command: Option<String>,
-    /// Default LSP `languageId`; sections can override it.
     pub lsp_language_id: Option<String>,
     pub languages: HashMap<String, LanguageConfig>,
     pub theme: ThemeName,
-    /// Comment character used by git's commit message template.
     pub comment_char: char,
     pub confirm_on_quit: bool,
 }
@@ -173,7 +143,6 @@ impl Config {
         config_path()
     }
 
-    /// Merge global defaults with the section for `lang`.
     pub fn settings_for(&self, lang: Lang) -> Settings {
         let overrides = self.language_config(lang);
         let pick_bool = |get: fn(&LanguageConfig) -> Option<bool>, default: bool| {
@@ -459,8 +428,6 @@ fn command(value: &str) -> Option<String> {
     }
 }
 
-/// Remove a `#` comment from a value, but keep `#` inside quotes (so
-/// `comment_char = "#"` still works).
 fn strip_comment(value: &str) -> &str {
     let mut quote = None;
     let mut previous = ' ';
@@ -524,7 +491,6 @@ fn config_path_from(
     if new_path.is_file() {
         return Some(new_path);
     }
-    // Explicit migration override only; ~/.config/nano-emacs/config is not read.
     if let Some(path) = legacy_env {
         return Some(PathBuf::from(path));
     }

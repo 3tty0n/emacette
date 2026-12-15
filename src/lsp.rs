@@ -1,9 +1,3 @@
-//! A deliberately small LSP client over stdio.
-//!
-//! It supports what the editor currently needs: initialize, full-text
-//! synchronization, `publishDiagnostics`, and completion. Everything runs on
-//! a reader thread so the UI never blocks on a language server.
-
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};

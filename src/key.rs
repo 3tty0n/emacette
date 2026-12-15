@@ -1,7 +1,3 @@
-//! Terminal-independent key representation.
-
-/// Map raw control codes that do not have a letter equivalent (C-_, C-\\,
-/// C-], C-^, C-SPC, C-h) to the character Emacs users expect.
 pub fn normalize_control(c: char) -> char {
     match c {
         '\u{0}' => ' ',
@@ -98,7 +94,6 @@ impl Key {
         }
     }
 
-    /// Human readable name, for the echo area.
     pub fn display(&self) -> String {
         let base = match self.code {
             KeyCode::Char(c) => {

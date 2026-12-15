@@ -1,11 +1,8 @@
-//! Editor state and key dispatch. This module has no terminal dependency so it
-//! can be driven headlessly from tests.
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::buffer::{Buffer, CaseOp, Coalesce, KillRing, Point};
+use crate::buffer::{Buffer, CaseOp, Coalesce, KillRing, Point, UndoTreeListing, UndoTreeRow};
 use crate::completion::{self, EditorCompletion};
 use crate::config::{Config, Settings};
 use crate::help;
@@ -29,6 +26,7 @@ pub enum Cmd {
     Quit,
     Undo,
     Redo,
+    UndoTreeVisualize,
     GotoLine,
     ToggleLineNumbers,
     ToggleTrailingWs,
@@ -105,6 +103,7 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("save-buffers-kill-terminal", Cmd::Quit),
     ("undo", Cmd::Undo),
     ("redo", Cmd::Redo),
+    ("undo-tree-visualize", Cmd::UndoTreeVisualize),
     ("goto-line", Cmd::GotoLine),
     ("toggle-line-numbers", Cmd::ToggleLineNumbers),
     ("toggle-trailing-whitespace", Cmd::ToggleTrailingWs),
@@ -185,8 +184,6 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
 ];
 
 impl Cmd {
-    /// Commands that modify the buffer text.  Dired listings are read-only,
-    /// so these are refused there.
     fn edits_text(self) -> bool {
         matches!(
             self,
@@ -245,7 +242,6 @@ enum ConfirmKind {
 struct Confirm {
     kind: ConfirmKind,
     question: String,
-    /// For `KillBuffer`: the slot to discard once the answer is yes.
     target: Option<usize>,
 }
 
@@ -254,18 +250,12 @@ pub struct Overlay {
     pub scroll: usize,
 }
 
-/// An active `M-%` query-replace: the loop state while the user answers
-/// each match.  Matching is literal and case-insensitive; the replacement
-/// preserves the case of the match (Emacs `case-replace`).
 #[derive(Clone, Debug)]
 pub struct QueryReplaceState {
     pub pattern: Vec<char>,
     pub replacement: String,
-    /// The match currently being offered.
     pub current: Option<Point>,
-    /// Matches already passed, most recent last (`^` walks back through it).
     pub history: Vec<Point>,
-    /// Replacements performed so far.
     pub count: usize,
 }
 
@@ -287,7 +277,6 @@ struct BufferSlot {
 }
 
 struct Tab {
-    /// `None` for the active tab, whose window set lives on `Editor`.
     windows: Option<WindowSet>,
 }
 
@@ -312,11 +301,8 @@ pub struct Editor {
     pub highlighter: Highlighter,
     pub minibuffer: Option<Minibuffer>,
     pub search: Option<SearchState>,
-    /// Active `M-%` query-replace loop.
     pub query_replace: Option<QueryReplaceState>,
     pub kill_ring: KillRing,
-    /// Last killed rectangle, as padded lines.  Shared across tabs like the
-    /// kill ring, and separate from it so `C-y` can stay linear.
     rectangle_kill: Vec<String>,
     pub editor_completion: Option<EditorCompletion>,
     pub spell: SpellState,
@@ -335,37 +321,21 @@ pub struct Editor {
     pub message: String,
     prefix: Option<Prefix>,
     meta_prefix: bool,
-    /// Numeric prefix argument set by `C-u` or `M-<digit>`.
     arg: Option<i64>,
-    /// Whether plain digits currently extend the argument (set by `C-u`).
     arg_collect: bool,
-    /// Whether a digit has already been collected into `arg`.
     arg_saw_digit: bool,
-    /// Whether the argument was built from `M-<digit>` presses.
     arg_meta: bool,
-    /// Keys of the command sequence currently being typed, for `C-x z`
-    /// (`repeat`).
     key_seq: Vec<Key>,
-    /// The last completed key sequence, replayed by `repeat`.
     last_seq: Option<Vec<Key>>,
-    /// True while `repeat` feeds a stored sequence back in.
     replaying: bool,
-    /// `C-x z` is armed: the next plain `z` repeats the command again.
     repeat_pending: bool,
-    /// Set by repeat itself so the replayed keys are not recorded.
     no_record: bool,
-    /// The echo area shows a trailing `-` when `C-u` is involved, as Emacs
-    /// does.
     arg_dash: bool,
     pub should_quit: bool,
     pub exit_code: i32,
     pub history: Vec<String>,
-    /// Hidden buffers still waiting for a save question on quit.
     quit_save_queue: Vec<usize>,
-    /// Whether finishing the queued saves should quit, rather than continue
-    /// with the active buffer's quit prompt.
     quit_after_hidden_saves: bool,
-    /// Set to request a full repaint on the next frame (e.g. C-l).
     pub needs_redraw: bool,
 }
 
@@ -384,7 +354,6 @@ impl Editor {
         }
     }
 
-    /// Open every file, giving each one its own tab, and show the first.
     pub fn open_files(files: Vec<PathBuf>, config: Config) -> io::Result<Self> {
         let mut files = files.into_iter();
         let Some(first) = files.next() else {
@@ -503,8 +472,6 @@ impl Editor {
         editor
     }
 
-    // ------------------------------------------------------------- helpers
-
     pub(crate) fn apply_view_settings(view: &mut View, settings: &Settings) {
         view.tab_width = settings.tab_width;
         view.line_numbers = settings.line_numbers;
@@ -524,8 +491,6 @@ impl Editor {
         self.load_active_view();
     }
 
-    /// Copy the live active view back into the window set. The active view is
-    /// the source of truth while the editor handles input.
     pub(crate) fn sync_active_view(&mut self) {
         self.view.point = self.buffer.point;
         let active = self.windows.active();
@@ -538,7 +503,6 @@ impl Editor {
         Self::apply_view_settings(&mut self.view, &self.settings);
     }
 
-    /// Push settings into every pane after a display option changes.
     fn refresh_views(&mut self) {
         self.sync_active_view();
         self.apply_settings();
@@ -585,8 +549,6 @@ impl Editor {
         self.exit_code = code;
     }
 
-    // ------------------------------------------------------------- windows
-
     fn split_window(&mut self, dir: SplitDir) {
         self.sync_active_view();
         let (width, height) = (self.view.width, self.view.height);
@@ -602,8 +564,6 @@ impl Editor {
             self.message = format!("Cannot split: at most {MAX_WINDOWS} windows");
             return;
         }
-        // Split panes own their whole rectangle; the frame keeps the mode
-        // line, echo area, menus, and tab bar.
         for window in self.windows.windows_mut() {
             window.view.chrome_rows = 0;
         }
@@ -614,12 +574,9 @@ impl Editor {
         self.message = format!("{} windows", self.windows.len());
     }
 
-    /// Load the buffer and view of the currently selected window.
     fn focus_active_window(&mut self) {
         let target_buffer = self.windows.active_window().buffer;
         if target_buffer != self.active_buffer && target_buffer < self.buffers.len() {
-            // The active view was synced before the selected window changed;
-            // stash without writing the old view into the new window.
             self.buffer.point = self.view.point;
             self.stash_buffer_state(self.active_buffer);
             self.active_buffer = target_buffer;
@@ -714,8 +671,6 @@ impl Editor {
         self.needs_redraw = true;
     }
 
-    // ------------------------------------------------------- buffers / tabs
-
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
     }
@@ -783,7 +738,6 @@ impl Editor {
         })
     }
 
-    /// Move the live buffer state into `index`.
     pub(crate) fn stash_buffer_state(&mut self, index: usize) {
         let slot = &mut self.buffers[index];
         slot.buffer = Some(std::mem::take(&mut self.buffer));
@@ -795,8 +749,6 @@ impl Editor {
         slot.spell = std::mem::take(&mut self.spell);
     }
 
-    /// Load the buffer state stored in `index` without touching the window
-    /// layout or transient UI state.
     pub(crate) fn load_buffer_state(&mut self, index: usize) {
         let (buffer, lsp, diagnostics, last_version, settings, mode, spell) = {
             let slot = &mut self.buffers[index];
@@ -823,7 +775,6 @@ impl Editor {
         self.lsp_completion = None;
     }
 
-    /// Save the active tab's window layout and live buffer state.
     fn stash_active_tab(&mut self) {
         self.buffer.point = self.view.point;
         self.sync_active_view();
@@ -832,7 +783,6 @@ impl Editor {
         self.stash_buffer_state(self.active_buffer);
     }
 
-    /// Load `active_tab` for interactive use.
     fn load_active_tab(&mut self) {
         let tab = self.active_tab;
         self.windows = self.tabs[tab]
@@ -934,7 +884,6 @@ impl Editor {
         self.message = "Closed tab".into();
     }
 
-    /// Show `buffer` in the active window without touching the tab bar.
     fn show_buffer_in_active_window(&mut self, index: usize) {
         if index == self.active_buffer {
             return;
@@ -964,11 +913,6 @@ impl Editor {
         }
     }
 
-    // ------------------------------------------------------- buffer names
-
-    /// Every reachable buffer name: the live buffer first, then hidden slots
-    /// in index order.  Two files sharing a basename yield the same name twice,
-    /// and the prompt cannot tell them apart.
     fn buffer_names(&self) -> Vec<String> {
         let mut names = vec![self.buffer.display_name()];
         for (index, slot) in self.buffers.iter().enumerate() {
@@ -981,8 +925,6 @@ impl Editor {
         names
     }
 
-    /// Resolve a typed name to a buffer slot.  An exact (case-insensitive)
-    /// match wins; otherwise a unique prefix selects the buffer.
     fn find_buffer_by_name(&self, name: &str) -> Option<usize> {
         let needle = name.to_lowercase();
         if self.buffer.display_name().to_lowercase() == needle {
@@ -1050,8 +992,6 @@ impl Editor {
         self.prime_completion();
     }
 
-    /// `C-x b`: show the named buffer in the active window.  An empty prompt
-    /// re-selects the current buffer; a name that does not exist is an error.
     fn switch_to_buffer_by_name(&mut self, name: &str) {
         match self.find_buffer_by_name(name) {
             Some(index) => {
@@ -1065,20 +1005,29 @@ impl Editor {
         }
     }
 
-    /// `C-x k`: remove the named buffer, if it is not the last one.  A buffer
-    /// with unsaved changes asks first, like the other discard prompts.
     fn kill_buffer_by_name(&mut self, name: &str) {
         let Some(index) = self.find_buffer_by_name(name) else {
             self.message = format!("No buffer matches '{name}'");
             return;
         };
-        let name = self.buffer_names().get(index).cloned().unwrap_or_default();
-        if self
-            .buffers
-            .get(index)
-            .and_then(|slot| slot.buffer.as_ref())
-            .is_some_and(|b| b.has_unsaved_changes())
-        {
+        let (name, unsaved) = if index == self.active_buffer {
+            (
+                self.buffer.display_name(),
+                self.buffer.has_unsaved_changes(),
+            )
+        } else {
+            let slot = &self.buffers[index];
+            (
+                slot.buffer
+                    .as_ref()
+                    .map(|b| b.display_name())
+                    .unwrap_or_default(),
+                slot.buffer
+                    .as_ref()
+                    .is_some_and(|b| b.has_unsaved_changes()),
+            )
+        };
+        if unsaved {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::KillBuffer,
                 question: format!("Buffer {name} has unsaved changes; kill it anyway? (y/n)"),
@@ -1090,9 +1039,6 @@ impl Editor {
         self.message = format!("Buffer {name} killed");
     }
 
-    /// Delete one buffer slot while preserving the window and buffer invariants.
-    /// The active slot is always occupied after this, so no window points at
-    /// nothing.
     fn remove_buffer(&mut self, index: usize) {
         if self.buffers.len() <= 1 {
             return;
@@ -1171,8 +1117,6 @@ impl Editor {
         };
     }
 
-    // ---------------------------------------------------------- key input
-
     pub fn handle_key(&mut self, key: Key) {
         self.kill_ring.begin_command();
         self.handle_key_inner(key);
@@ -1222,6 +1166,7 @@ impl Editor {
             None
         };
         self.buffer.begin_command();
+        let before = self.buffer.point;
         self.handle_normal(key);
         self.finish_arg(key);
         if (self.settings.editor_completion || self.editor_completion.is_some())
@@ -1230,12 +1175,11 @@ impl Editor {
             self.update_editor_completion(false);
         }
         self.buffer.end_command(coalesce);
+        if self.buffer.point.row != before.row {
+            self.undo_tree_preview();
+        }
     }
 
-    // ------------------------------------------------- numeric arguments
-
-    /// `C-u`: set the universal argument. Repeated presses multiply it
-    /// (`C-u C-u` is 16); digits typed afterwards replace it.
     fn universal_argument(&mut self) {
         self.arg = Some(self.arg.unwrap_or(1) * 4);
         self.arg_collect = true;
@@ -1245,7 +1189,6 @@ impl Editor {
         self.show_arg();
     }
 
-    /// `M-<digit>`: start or extend a numeric argument from digits alone.
     fn meta_digit(&mut self, digit: i64) {
         if self.arg_meta {
             self.arg = Some(self.arg.unwrap_or(0) * 10 + digit);
@@ -1259,8 +1202,6 @@ impl Editor {
         self.show_arg();
     }
 
-    /// A plain digit typed after `C-u`: the first digit replaces the
-    /// universal argument's 4, further digits accumulate (`C-u 1 2` is 12).
     fn append_digit(&mut self, digit: i64) {
         self.arg = Some(if self.arg_saw_digit {
             self.arg.unwrap_or(0) * 10 + digit
@@ -1279,7 +1220,6 @@ impl Editor {
         );
     }
 
-    /// Take the numeric argument and reset the argument state.
     fn take_arg(&mut self) -> Option<i64> {
         let arg = self.arg;
         self.clear_arg();
@@ -1294,14 +1234,10 @@ impl Editor {
         self.arg_dash = false;
     }
 
-    /// How many times the current command should run, from `C-u`/`M-<digit>`.
     fn arg_count(&mut self) -> usize {
         self.take_arg().map(|n| n.max(1) as usize).unwrap_or(1)
     }
 
-    /// A numeric argument belongs to the command that follows it. Keys that
-    /// build the argument, and keys that only start a prefix sequence, keep
-    /// it for that command.
     fn finish_arg(&mut self, key: Key) {
         let plain_digit =
             !key.ctrl && !key.alt && matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit());
@@ -1317,8 +1253,6 @@ impl Editor {
         self.clear_arg();
     }
 
-    /// `C-SPC` and `M-x set-mark-command`: set the mark, or pop the mark
-    /// ring when a numeric argument is pending.
     fn set_mark_or_pop(&mut self) {
         if self.arg.take().is_some() {
             if self.buffer.pop_mark().is_none() {
@@ -1353,7 +1287,10 @@ impl Editor {
             self.update_search();
             return;
         }
-        if self.buffer.dired_dir.is_some() || self.buffer.is_buffer_list() {
+        if self.buffer.dired_dir.is_some()
+            || self.buffer.is_buffer_list()
+            || self.buffer.is_undo_tree()
+        {
             self.message = "Text is read-only".into();
             return;
         }
@@ -1495,7 +1432,6 @@ impl Editor {
         words
     }
 
-    /// Candidates currently shown in the completion menu, if any.
     pub fn completion_menu(&self) -> Option<(&[String], Option<usize>)> {
         if let Some(minibuffer) = &self.minibuffer {
             if let Some(completion) = &minibuffer.completion {
@@ -1518,8 +1454,6 @@ impl Editor {
             .unwrap_or(0)
     }
 
-    /// Rainbow-parenthesis depths for one Lisp line.  Only delimiters get a
-    /// depth; strings and comments are skipped.
     pub fn rainbow_row(&mut self, row: usize) -> Option<Vec<u8>> {
         if !self.mode.is_lisp() || row >= self.buffer.line_count() {
             return None;
@@ -1626,7 +1560,6 @@ impl Editor {
         }
     }
 
-    /// Send full-text changes to the language server once per buffer version.
     pub fn sync_lsp(&mut self) {
         let Some(lsp) = self.lsp.as_mut() else {
             return;
@@ -1638,7 +1571,6 @@ impl Editor {
         self.last_lsp_version = self.buffer.version;
     }
 
-    /// Drain language-server events. Returns true when the display changed.
     pub fn poll_lsp(&mut self) -> bool {
         self.sync_lsp();
         let events = match self.lsp.as_mut() {
@@ -1970,9 +1902,6 @@ impl Editor {
             key.alt = true;
         }
 
-        // `C-x z` arms a repeat: the next plain `z` runs the command again,
-        // and any other key cancels it.  Keys fed back by the replay itself
-        // must not re-trigger it.
         if self.repeat_pending && !self.replaying {
             if key.code == KeyCode::Char('z') && !key.ctrl && !key.alt {
                 self.no_record = true;
@@ -2011,8 +1940,16 @@ impl Editor {
             }
         }
 
-        // Digits typed after `C-u` build the numeric argument instead of
-        // inserting themselves.
+        if self.buffer.is_undo_tree() {
+            if self.handle_undo_tree_key(&key) {
+                return;
+            }
+            if self.undo_tree_edit_key(&key) {
+                self.message = "Text is read-only".into();
+                return;
+            }
+        }
+
         if self.arg_collect && !key.ctrl && !key.alt {
             if let KeyCode::Char(c) = key.code {
                 if let Some(digit) = c.to_digit(10) {
@@ -2082,9 +2019,6 @@ impl Editor {
         self.finish_key_sequence(key);
     }
 
-    /// Complete the `C-x z` repeat bookkeeping for one dispatched key: seal
-    /// the recorded sequence, or drop it when the key cancels, repeats, or
-    /// only continues a prefix.
     fn finish_key_sequence(&mut self, key: Key) {
         if self.no_record {
             self.key_seq.clear();
@@ -2099,16 +2033,12 @@ impl Editor {
         if self.replaying || self.prefix.is_some() || self.key_seq.is_empty() {
             return;
         }
-        // Numeric-argument keys extend the sequence instead of completing it,
-        // so `C-u 3 C-n` is replayed with its count.
         if key.ctrl && !key.alt && key.code == KeyCode::Char('u') {
             return;
         }
         if key.alt && matches!(key.code, KeyCode::Char(c) if c.is_ascii_digit()) {
             return;
         }
-        // A lone `M-x` only opens the prompt; the command it ends up running
-        // is recorded by `run_mx`, so keep the previous sequence until then.
         if self.key_seq.len() == 1
             && self.key_seq[0].alt
             && matches!(self.key_seq[0].code, KeyCode::Char('x'))
@@ -2119,8 +2049,6 @@ impl Editor {
         self.last_seq = Some(std::mem::take(&mut self.key_seq));
     }
 
-    /// `C-x z`: replay the last recorded command sequence.  A following `z`
-    /// repeats it again, as in Emacs.
     fn repeat_command(&mut self) {
         let Some(seq) = self.last_seq.clone() else {
             self.message = "No previous command".into();
@@ -2219,8 +2147,6 @@ impl Editor {
                 self.prefix = Some(Prefix::Cc);
                 self.message = "C-c-".into();
             }
-            // crossterm reports the raw 0x1f byte (C-_ and C-/) as C-7,
-            // so accept that spelling too.
             '/' | '_' | '7' => self.undo(),
             'u' => self.universal_argument(),
             ' ' | '@' => self.set_mark_or_pop(),
@@ -2309,8 +2235,6 @@ impl Editor {
         }
     }
 
-    /// `C-M-<char>` commands.  Terminals deliver these as Ctrl+Alt or as
-    /// ESC followed by Ctrl.
     fn handle_ctrl_alt(&mut self, c: char) {
         let c = crate::key::normalize_control(c);
         match c.to_ascii_lowercase() {
@@ -2340,7 +2264,6 @@ impl Editor {
                     }
                 }
                 KeyCode::Char('u') if key.ctrl => self.undo(),
-                // `C-x u` is the classic Emacs undo binding.
                 KeyCode::Char('u') if !key.ctrl && !key.alt => self.undo(),
                 KeyCode::Char('r') if key.ctrl => self.redo(),
                 KeyCode::Char('h') if key.ctrl => {
@@ -2415,8 +2338,6 @@ impl Editor {
         }
     }
 
-    // ------------------------------------------------------------ commands
-
     fn undo(&mut self) {
         if self.refuse_in_dired() {
             return;
@@ -2439,7 +2360,6 @@ impl Editor {
         }
     }
 
-    /// Dired listings cannot be edited; report that and return true.
     fn refuse_in_dired(&mut self) -> bool {
         if self.buffer.dired_dir.is_some() {
             self.message = "Text is read-only".into();
@@ -2502,8 +2422,6 @@ impl Editor {
             self.message = "Copied region".into();
         }
     }
-
-    // --------------------------------------------------------- rectangles
 
     fn toggle_rectangle_mark(&mut self) {
         let enabled = self.buffer.toggle_rectangle_mark();
@@ -2648,8 +2566,6 @@ impl Editor {
         self.message = format!("Opened rectangle {}x{}", rect.width(), rect.height());
     }
 
-    // ------------------------------------------------- lines & sentences
-
     fn transpose_lines_cmd(&mut self) {
         if self.refuse_in_dired() {
             return;
@@ -2716,8 +2632,6 @@ impl Editor {
         }
     }
 
-    /// `M-q` (`fill-paragraph`): re-wrap the paragraph around point at
-    /// `fill_column`, keeping the paragraph's indentation.
     fn fill_paragraph_cmd(&mut self) {
         if self.refuse_in_dired() {
             return;
@@ -2784,7 +2698,7 @@ impl Editor {
             .map(|line| line.iter().collect())
             .collect();
         if old == out {
-            return; // already filled
+            return;
         }
         let point = self.buffer.point;
         let start = Point::new(first, 0);
@@ -2864,7 +2778,6 @@ impl Editor {
         ));
     }
 
-    /// `M-[` / `C-x [`: half a page back, as Emacs's page commands do.
     fn backward_page_cmd(&mut self) {
         let step = self.page_step();
         self.buffer.move_vertical(-(step as isize));
@@ -2999,8 +2912,6 @@ impl Editor {
         self.buffer.insert_text(&text);
     }
 
-    /// `auto-fill-mode`: break the current line at the last whitespace that
-    /// fits within `fill_column` after a self-insert.
     fn auto_fill(&mut self) {
         let fill_column = self.settings.fill_column;
         if fill_column == 0 {
@@ -3059,9 +2970,6 @@ impl Editor {
         }
     }
 
-    // --------------------------------------------------------------- dired
-
-    /// Dired-specific keys. Returns true when the key was consumed.
     fn handle_dired_key(&mut self, key: &Key) -> bool {
         match key.code {
             KeyCode::Enter if !key.ctrl && !key.alt => {
@@ -3106,7 +3014,6 @@ impl Editor {
         }
     }
 
-    /// Keys that would edit the buffer; dired listings reject them.
     fn dired_edit_key(&self, key: &Key) -> bool {
         match key.code {
             KeyCode::Char(_) if !key.ctrl && !key.alt => true,
@@ -3139,24 +3046,16 @@ impl Editor {
         }
     }
 
-    // ------------------------------------------------------- buffer list
-
-    /// `C-x C-b` / `M-x list-buffers`: show the buffer list in the active
-    /// window.  The listing is regenerated from live buffer state on every
-    /// invocation, so it is never stale when it appears.
     fn list_buffers(&mut self) {
         let mut listed: Vec<(String, bool, usize, usize)> = Vec::new();
-        // (display name, modified, character size, line count) per row.
 
-        // The live buffer comes first, then hidden slots.  Existing listings
-        // are skipped so the list never shows itself.
-        if !self.buffer.is_buffer_list() {
+        if !self.buffer.is_buffer_list() && !self.buffer.is_undo_tree() {
             listed.push(Self::buffer_list_stats(&self.buffer));
         }
         for (index, slot) in self.buffers.iter().enumerate() {
             if index != self.active_buffer {
                 if let Some(buffer) = &slot.buffer {
-                    if !buffer.is_buffer_list() {
+                    if !buffer.is_buffer_list() && !buffer.is_undo_tree() {
                         listed.push(Self::buffer_list_stats(buffer));
                     }
                 }
@@ -3173,7 +3072,6 @@ impl Editor {
 
         let mut buffer = Buffer::from_text(&text, None);
         buffer.buffer_list = Some(names);
-        // Point starts on the first listed row.
         if !buffer.lines.is_empty() {
             buffer.point = Point::new(0, 0);
         }
@@ -3181,8 +3079,6 @@ impl Editor {
         self.message = format!("{} buffers", listed.len());
     }
 
-    /// Show a generated listing (buffer list) in the active window, keeping
-    /// the previous buffer alive in its slot.
     fn show_listing(&mut self, buffer: Buffer) {
         let version = buffer.version;
         let mode = buffer_mode(&buffer);
@@ -3217,8 +3113,6 @@ impl Editor {
         self.start_lsp();
     }
 
-    /// `(display name, modified, character size, line count)` for one buffer-list
-    /// row.
     fn buffer_list_stats(buffer: &Buffer) -> (String, bool, usize, usize) {
         (
             buffer.display_name(),
@@ -3228,7 +3122,6 @@ impl Editor {
         )
     }
 
-    /// Buffer-list keys.  Returns true when the key was consumed.
     fn handle_buffer_list_key(&mut self, key: &Key) -> bool {
         match key.code {
             KeyCode::Enter if !key.ctrl && !key.alt => {
@@ -3247,7 +3140,6 @@ impl Editor {
         }
     }
 
-    /// Keys that would edit the buffer; listings reject them.
     fn buffer_list_edit_key(&self, key: &Key) -> bool {
         match key.code {
             KeyCode::Char(_) if !key.ctrl && !key.alt => true,
@@ -3280,8 +3172,6 @@ impl Editor {
         }
     }
 
-    /// `RET` on a row: show that buffer in the active window, replacing the
-    /// list.
     fn buffer_list_open(&mut self) {
         let row = self.buffer.point.row;
         let Some(name) = self.buffer.buffer_list_name(row).map(str::to_string) else {
@@ -3303,8 +3193,6 @@ impl Editor {
         }
     }
 
-    /// Re-read the buffer list, keeping point on the same row when it still
-    /// exists.
     fn buffer_list_refresh(&mut self) {
         let current = self
             .buffer
@@ -3328,6 +3216,358 @@ impl Editor {
         self.message = "Buffer list refreshed".into();
     }
 
+    fn undo_tree_visualize(&mut self) {
+        let source = if self.buffer.is_undo_tree() {
+            self.buffer.undo_tree_source().map(str::to_string)
+        } else {
+            None
+        };
+        let source_index = match source.as_deref() {
+            Some(name) => self.find_buffer_by_name(name),
+            None => Some(self.active_buffer),
+        };
+        let listed = source_index.map(|index| self.undo_tree_listing_at(index));
+        let Some((text, rows, parents, name)) = listed else {
+            self.message = format!("No buffer matches '{}'", source.unwrap_or_default());
+            return;
+        };
+        let here = self
+            .buffer
+            .undo_tree_node(self.buffer.point.row)
+            .unwrap_or(usize::MAX);
+        let target = if here != usize::MAX {
+            here
+        } else {
+            self.current_undo_node_at(source.as_deref())
+        };
+        let current_row = rows.iter().position(|&id| id == target);
+        let mut buffer = Buffer::from_text(&text, None);
+        buffer.undo_tree = Some(UndoTreeListing {
+            rows,
+            parents,
+            source: name,
+        });
+        if let Some(row) = current_row {
+            buffer.point = Point::new(row, 0);
+        }
+        if self.windows.len() == 1 {
+            self.split_window(SplitDir::LeftRight);
+        }
+        match (self.windows.len() > 1, source_index) {
+            (true, Some(source_index)) => self.show_undo_tree_split(buffer, source_index),
+            _ => self.show_listing(buffer),
+        }
+        self.message = "Undo tree".into();
+    }
+
+    fn show_undo_tree_split(&mut self, listing: Buffer, source_index: usize) {
+        let version = listing.version;
+        let mode = buffer_mode(&listing);
+        let settings = self.config.settings_for(mode);
+        self.buffer.point = self.view.point;
+        self.sync_active_view();
+        self.stash_buffer_state(self.active_buffer);
+        self.buffers.push(BufferSlot {
+            buffer: Some(listing),
+            lsp: None,
+            diagnostics: Vec::new(),
+            last_lsp_version: version,
+            settings,
+            mode,
+            spell: SpellState::default(),
+        });
+        let listing_index = self.buffers.len() - 1;
+        let active = self.windows.active();
+        self.windows.window_mut(active).buffer = listing_index;
+        let point = self.buffers[source_index]
+            .buffer
+            .as_ref()
+            .map_or(Point::default(), |buffer| buffer.point);
+        let other = self
+            .windows
+            .windows_for_buffer(source_index)
+            .into_iter()
+            .find(|&index| index != active)
+            .unwrap_or((active + 1) % self.windows.len());
+        if self.windows.window(other).buffer != source_index {
+            self.windows.window_mut(other).buffer = source_index;
+        }
+        self.windows.window_mut(other).view.point = point;
+        self.active_buffer = listing_index;
+        self.load_buffer_state(listing_index);
+        self.editor_completion = None;
+        self.search = None;
+        self.query_replace = None;
+        self.view = self.windows.active_window().view;
+        self.view.point = self.buffer.point;
+        self.view.clamp(&self.buffer);
+        self.view.ensure_visible(&self.buffer);
+        Self::apply_view_settings(&mut self.view, &self.settings);
+        self.sync_active_view();
+        self.needs_redraw = true;
+        self.start_lsp();
+        self.undo_tree_preview();
+    }
+
+    fn undo_tree_preview(&mut self) -> bool {
+        if !self.buffer.is_undo_tree() || self.windows.len() < 2 {
+            return false;
+        }
+        let Some(node) = self.buffer.undo_tree_node(self.buffer.point.row) else {
+            return false;
+        };
+        let Some(name) = self.buffer.undo_tree_source().map(str::to_string) else {
+            return false;
+        };
+        let Some(index) = self.find_buffer_by_name(&name) else {
+            return false;
+        };
+        let windows: Vec<usize> = self.windows.windows_for_buffer(index);
+        if windows.is_empty() {
+            return false;
+        }
+        let previous = self.active_buffer;
+        if index != self.active_buffer {
+            self.sync_active_view();
+            self.stash_buffer_state(self.active_buffer);
+            self.active_buffer = index;
+            self.load_buffer_state(index);
+        }
+        self.buffer.goto_undo_node(node);
+        for &window in &windows {
+            let mut view = self.windows.window_mut(window).view;
+            view.point = self.buffer.point;
+            view.clamp(&self.buffer);
+            view.ensure_visible(&self.buffer);
+            self.windows.window_mut(window).view = view;
+        }
+        if index != previous {
+            self.stash_buffer_state(index);
+            self.active_buffer = previous;
+            self.load_buffer_state(previous);
+            self.view = self.windows.active_window().view;
+            self.view.point = self.buffer.point;
+            self.sync_active_view();
+        }
+        self.needs_redraw = true;
+        true
+    }
+
+    fn undo_tree_listing_at(
+        &self,
+        index: usize,
+    ) -> (String, Vec<usize>, Vec<Option<usize>>, String) {
+        if index == self.active_buffer {
+            Self::undo_tree_listing(&self.buffer)
+        } else {
+            self.buffers[index]
+                .buffer
+                .as_ref()
+                .map(Self::undo_tree_listing)
+                .unwrap_or_default()
+        }
+    }
+
+    fn current_undo_node_at(&self, source: Option<&str>) -> usize {
+        match source {
+            Some(name) if self.buffer.display_name() != name => self
+                .buffers
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != self.active_buffer)
+                .find_map(|(_, slot)| slot.buffer.as_ref())
+                .filter(|buffer| buffer.display_name() == name)
+                .map_or(usize::MAX, |buffer| buffer.undo_current()),
+            _ => self.buffer.undo_current(),
+        }
+    }
+
+    fn undo_tree_listing(buffer: &Buffer) -> (String, Vec<usize>, Vec<Option<usize>>, String) {
+        let rows = buffer.undo_tree_rows();
+        let mut text = String::new();
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in &rows {
+            text.push_str(&Self::undo_tree_row_text(
+                row,
+                &buffer.undo_tree_summary(row.id),
+            ));
+            text.push('\n');
+            ids.push(row.id);
+        }
+        let parents: Vec<Option<usize>> = ids
+            .iter()
+            .map(|&id| {
+                buffer
+                    .undo_tree_parent_id(id)
+                    .and_then(|parent| ids.iter().position(|&other| other == parent))
+            })
+            .collect();
+        (text, ids, parents, buffer.display_name())
+    }
+
+    fn undo_tree_row_text(row: &UndoTreeRow, summary: &str) -> String {
+        let marker = if row.current { '*' } else { ' ' };
+        let mut prefix = String::new();
+        for &rail in &row.rails {
+            prefix.push_str(if rail { "|   " } else { "    " });
+        }
+        let connector = if row.depth == 0 {
+            ""
+        } else if row.last {
+            "`-- "
+        } else {
+            "+-- "
+        };
+        format!("{marker} {:<4}{}{connector}{summary}", row.id, prefix)
+    }
+
+    fn handle_undo_tree_key(&mut self, key: &Key) -> bool {
+        let plain = !key.ctrl && !key.alt;
+        match key.code {
+            KeyCode::Enter if plain => {
+                self.undo_tree_open();
+                true
+            }
+            KeyCode::Char('g') if plain => {
+                self.undo_tree_visualize();
+                true
+            }
+            KeyCode::Char('q') if plain => {
+                self.close_tab();
+                true
+            }
+            KeyCode::Char('n') if key.ctrl && !key.alt => {
+                let n = self.arg_count() as isize;
+                self.undo_tree_step(n);
+                true
+            }
+            KeyCode::Char('p') if key.ctrl && !key.alt => {
+                let n = self.arg_count() as isize;
+                self.undo_tree_step(-n);
+                true
+            }
+            KeyCode::Char('f') if key.ctrl && !key.alt => {
+                self.undo_tree_step_child(1);
+                true
+            }
+            KeyCode::Char('b') if key.ctrl && !key.alt => {
+                self.undo_tree_step_child(-1);
+                true
+            }
+            KeyCode::Char('f') if key.alt && !key.ctrl => {
+                self.undo_tree_step_child(1);
+                true
+            }
+            KeyCode::Char('b') if key.alt && !key.ctrl => {
+                self.undo_tree_step_child(-1);
+                true
+            }
+            KeyCode::Char('<') if key.alt && !key.ctrl => {
+                self.undo_tree_set_point(0);
+                true
+            }
+            KeyCode::Char('>') if key.alt && !key.ctrl => {
+                let last = self.buffer.undo_tree_row_count().saturating_sub(1);
+                self.undo_tree_set_point(last);
+                true
+            }
+            KeyCode::Down if plain => {
+                let n = self.arg_count() as isize;
+                self.undo_tree_step(n);
+                true
+            }
+            KeyCode::Up if plain => {
+                let n = self.arg_count() as isize;
+                self.undo_tree_step(-n);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn undo_tree_step(&mut self, delta: isize) {
+        let last = self.buffer.undo_tree_row_count().saturating_sub(1) as isize;
+        let row = (self.buffer.point.row as isize + delta).clamp(0, last) as usize;
+        self.undo_tree_set_point(row);
+    }
+
+    fn undo_tree_step_child(&mut self, delta: isize) {
+        let row = self.buffer.point.row;
+        let target = if delta > 0 {
+            self.buffer.undo_tree_children(row).first().copied()
+        } else {
+            self.buffer.undo_tree_parent(row)
+        };
+        if let Some(row) = target {
+            self.undo_tree_set_point(row);
+        }
+    }
+
+    fn undo_tree_set_point(&mut self, row: usize) {
+        self.buffer.set_point(Point::new(row, 0));
+        self.undo_tree_preview();
+    }
+
+    fn undo_tree_edit_key(&self, key: &Key) -> bool {
+        match key.code {
+            KeyCode::Char(_) if !key.ctrl && !key.alt => true,
+            KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab if !key.ctrl && !key.alt => true,
+            KeyCode::Backspace | KeyCode::Delete => true,
+            KeyCode::Char(c) if key.ctrl => {
+                matches!(
+                    c.to_ascii_lowercase(),
+                    'd' | 'h' | 'k' | 'y' | 'w' | 't' | 'o' | 'j' | '/' | '_' | '7'
+                )
+            }
+            KeyCode::Char(c) if key.alt => !matches!(
+                c,
+                'f' | 'b'
+                    | 'a'
+                    | 'e'
+                    | '<'
+                    | '>'
+                    | 'v'
+                    | 'w'
+                    | 'g'
+                    | 'x'
+                    | 'm'
+                    | 'h'
+                    | '='
+                    | '['
+                    | ']'
+            ),
+            _ => false,
+        }
+    }
+
+    fn undo_tree_open(&mut self) {
+        let row = self.buffer.point.row;
+        let Some(node) = self.buffer.undo_tree_node(row) else {
+            self.message = "No undo node on this line".into();
+            return;
+        };
+        let Some(name) = self.buffer.undo_tree_source().map(str::to_string) else {
+            self.message = "No source buffer".into();
+            return;
+        };
+        let Some(index) = self.find_buffer_by_name(&name) else {
+            self.message = format!("No buffer matches '{name}'");
+            return;
+        };
+        if index != self.active_buffer {
+            self.show_buffer_in_active_window(index);
+        }
+        if self.buffer.goto_undo_node(node) {
+            self.view.point = self.buffer.point;
+            self.view.clamp(&self.buffer);
+            self.view.ensure_visible(&self.buffer);
+            self.sync_active_view();
+            self.message = format!("Moved to undo node {node}");
+        } else {
+            self.message = format!("Already at undo node {node}");
+        }
+    }
+
     fn save_buffer(&mut self) {
         if self.buffer.dired_dir.is_some() {
             self.message = "Dired buffer is read-only".into();
@@ -3335,6 +3575,10 @@ impl Editor {
         }
         if self.buffer.is_buffer_list() {
             self.message = "Buffer list is read-only".into();
+            return;
+        }
+        if self.buffer.is_undo_tree() {
+            self.message = "Undo tree is read-only".into();
             return;
         }
         if self.buffer.path.is_none() {
@@ -3357,7 +3601,10 @@ impl Editor {
     }
 
     fn save_and_quit(&mut self) {
-        if self.buffer.dired_dir.is_some() || self.buffer.is_buffer_list() {
+        if self.buffer.dired_dir.is_some()
+            || self.buffer.is_buffer_list()
+            || self.buffer.is_undo_tree()
+        {
             self.request_hidden_saves(true);
             return;
         }
@@ -3397,9 +3644,6 @@ impl Editor {
         }
     }
 
-    /// Queue the hidden buffers that have unsaved work and ask about the
-    /// first one.  `quit_after` finishes the quit once all are handled;
-    /// otherwise the active buffer's own quit prompt follows.
     fn request_hidden_saves(&mut self, quit_after: bool) {
         self.quit_after_hidden_saves = quit_after;
         self.quit_save_queue = self
@@ -3428,7 +3672,6 @@ impl Editor {
                 self.quit_save_queue.remove(0);
                 continue;
             };
-            // An unnamed hidden buffer has nowhere to go, so it is discarded.
             if !buffer.has_unsaved_changes() || buffer.path.is_none() {
                 self.quit_save_queue.remove(0);
                 continue;
@@ -3461,7 +3704,6 @@ impl Editor {
         }
     }
 
-    /// Save the hidden buffer that is currently being asked about.
     fn save_queued_hidden(&mut self, index: usize) {
         let result = self
             .buffers
@@ -3472,7 +3714,6 @@ impl Editor {
             Some(Ok(path)) => self.message = format!("Wrote {}", path.display()),
             Some(Err(e)) => {
                 self.message = format!("Save failed: {e}");
-                // The buffer stays modified, so the final prompt still warns.
             }
             None => {}
         }
@@ -3610,8 +3851,6 @@ impl Editor {
         }
     }
 
-    // -------------------------------------------------------------- search
-
     fn start_search(&mut self, dir: i32) {
         self.search = Some(SearchState {
             query: Vec::new(),
@@ -3656,10 +3895,6 @@ impl Editor {
                     self.abort_search();
                 }
                 'w' => {
-                    // `C-w`: append the word or character at point to the
-                    // query, lower-cased while the search folds case.  The
-                    // match start is where the search left point, so yank
-                    // from just after the matched text.
                     let start = match search.current {
                         Some(p) => Point::new(p.row, p.col + search.query.len()),
                         None => self.buffer.point,
@@ -3690,13 +3925,11 @@ impl Editor {
             },
             KeyCode::Char(c) if key.alt => match c.to_ascii_lowercase() {
                 'c' => {
-                    // `M-c`: toggle case sensitivity of the search.
                     search.case = Some(!search.fold());
                     self.search = Some(search);
                     self.update_search();
                 }
                 '%' => {
-                    // `M-%`: start query-replace with the search string.
                     let query = search.query_string();
                     self.search = Some(search);
                     if !query.is_empty() {
@@ -3813,9 +4046,6 @@ impl Editor {
         };
         if keep {
             if search.current.is_some() && self.buffer.point != search.origin {
-                // Emacs pushes the mark at the search origin without
-                // activating it: `C-x C-x` can go back, but the range is not
-                // highlighted and typing does not replace it.
                 self.buffer.push_mark(search.origin, false);
             }
         } else {
@@ -3831,11 +4061,6 @@ impl Editor {
         self.message = "Quit".into();
     }
 
-    // ------------------------------------------------------ query replace
-
-    /// `M-%` / `M-x query-replace`: ask for the string to replace.  A
-    /// `Some(from)` starts directly at the replacement prompt, which is what
-    /// `M-%` during isearch does with the search string.
     fn prompt_query_replace(&mut self, from: Option<String>) {
         if self.refuse_in_dired() {
             return;
@@ -3858,8 +4083,6 @@ impl Editor {
         self.minibuffer = Some(minibuffer);
     }
 
-    /// `M-x replace-string`: the same prompts, but every match is replaced
-    /// without asking.
     fn prompt_replace_string(&mut self) {
         if self.refuse_in_dired() {
             return;
@@ -3891,8 +4114,6 @@ impl Editor {
         });
     }
 
-    /// `M-x replace-string` loop: replace every match from point to the end
-    /// of the buffer, as Emacs does (no wrap-around).
     fn replace_all_occurrences(&mut self, from: &str, to: &str) {
         if self.refuse_in_dired() {
             return;
@@ -3925,7 +4146,6 @@ impl Editor {
                 '^' => self.qr_backup(),
                 'q' => self.qr_exit(None),
                 '?' => self.qr_help(),
-                // Emacs exits and rereads the key; exit and run it instead.
                 _ => {
                     self.qr_exit(None);
                     self.handle_normal(key);
@@ -4033,8 +4253,6 @@ impl Editor {
         }
     }
 
-    /// `!`: replace every remaining match.  Each replacement is its own undo
-    /// group, so `C-/` steps back through them like in Emacs.
     fn qr_replace_all(&mut self) {
         let Some(mut qr) = self.query_replace.take() else {
             return;
@@ -4055,7 +4273,6 @@ impl Editor {
         self.message = occurrences_message(qr.count);
     }
 
-    /// `^`: offer the previous match again.
     fn qr_backup(&mut self) {
         let Some(mut qr) = self.query_replace.take() else {
             return;
@@ -4085,8 +4302,6 @@ impl Editor {
             self.message = message.to_string();
         }
     }
-
-    // ---------------------------------------------------------- minibuffer
 
     fn handle_minibuffer(&mut self, key: Key) {
         if self.minibuffer.is_none() {
@@ -4305,16 +4520,20 @@ impl Editor {
             let index = completion.index.unwrap_or(0);
             completion.candidates.get(index).cloned()
         });
-        // In file prompts, RET on an existing directory: find-file opens a
-        // dired listing (like Emacs); write-file stays in the prompt so the
-        // file name can be completed inside that directory.
         if matches!(
             &mb.kind,
             PromptKind::FindFile | PromptKind::WriteFile { .. }
         ) && !trimmed.is_empty()
         {
             let path = self.resolve_path(&trimmed);
-            if path.is_dir() {
+            let top_hit_extends = matches!(&mb.kind, PromptKind::FindFile)
+                && highlighted.as_ref().is_some_and(|candidate| {
+                    candidate.len() > trimmed.len()
+                        && candidate
+                            .to_lowercase()
+                            .starts_with(&trimmed.to_lowercase())
+                });
+            if path.is_dir() && !top_hit_extends {
                 if matches!(&mb.kind, PromptKind::FindFile) {
                     self.open_dired(path);
                     return;
@@ -4331,11 +4550,19 @@ impl Editor {
         }
         match mb.kind {
             PromptKind::Mx => {
-                if trimmed.is_empty() {
+                let name = match &highlighted {
+                    Some(candidate)
+                        if trimmed.is_empty() || !COMMANDS.iter().any(|(n, _)| *n == trimmed) =>
+                    {
+                        candidate.clone()
+                    }
+                    _ => trimmed.clone(),
+                };
+                if name.is_empty() {
                     return;
                 }
-                self.push_history(&trimmed);
-                self.run_mx(&trimmed);
+                self.push_history(&name);
+                self.run_mx(&name);
             }
             PromptKind::GotoLine => match trimmed.parse::<usize>() {
                 Ok(n) if n >= 1 => {
@@ -4350,10 +4577,7 @@ impl Editor {
                 }
                 self.push_history(&trimmed);
                 let path = self.resolve_path(&trimmed);
-                // The candidate menu visually selects its first row.  Let RET
-                // open that row when the typed text is not an existing path,
-                // so `readme` opens `README.md` without a prior TAB.
-                let path = if path.exists() {
+                let path = if path.is_file() {
                     path
                 } else if let Some(candidate) = highlighted {
                     self.resolve_path(&candidate)
@@ -4422,8 +4646,6 @@ impl Editor {
                 }
                 let c = text.chars().next().unwrap();
                 let n = self.take_arg().map(|a| a.max(1) as usize).unwrap_or(1);
-                // Emacs: a lower-case char matches case-insensitively, an
-                // upper-case one is matched exactly.
                 let fold = !c.is_uppercase();
                 if !self.buffer.zap_to_char(c, fold, n, &mut self.kill_ring) {
                     self.message = format!("Character {c} not found");
@@ -4440,19 +4662,32 @@ impl Editor {
                 }
             },
             PromptKind::SwitchToBuffer => {
-                if trimmed.is_empty() {
+                let name = self.buffer_prompt_name(&trimmed, highlighted.as_ref());
+                if name.is_empty() {
                     return;
                 }
-                self.push_history(&trimmed);
-                self.switch_to_buffer_by_name(&trimmed);
+                self.push_history(&name);
+                self.switch_to_buffer_by_name(&name);
             }
             PromptKind::KillBuffer => {
-                if trimmed.is_empty() {
+                let name = self.buffer_prompt_name(&trimmed, highlighted.as_ref());
+                if name.is_empty() {
                     return;
                 }
-                self.push_history(&trimmed);
-                self.kill_buffer_by_name(&trimmed);
+                self.push_history(&name);
+                self.kill_buffer_by_name(&name);
             }
+        }
+    }
+
+    fn buffer_prompt_name(&self, trimmed: &str, highlighted: Option<&String>) -> String {
+        match (trimmed, highlighted) {
+            (name, Some(candidate))
+                if name.is_empty() || self.find_buffer_by_name(name).is_none() =>
+            {
+                candidate.clone()
+            }
+            (name, _) => name.to_string(),
         }
     }
 
@@ -4460,10 +4695,6 @@ impl Editor {
         let Some(kind) = self.minibuffer.as_ref().map(|m| m.kind.clone()) else {
             return;
         };
-        // Keep cycling the candidates of the current directory before doing
-        // anything else, even when the selected candidate ends with `/`.
-        // Moving into a subdirectory is a separate action (RET), so siblings
-        // are offered first.
         if self.cycle_completion(forward) {
             return;
         }
@@ -4481,8 +4712,6 @@ impl Editor {
         }
     }
 
-    /// Fill the candidate menu without changing the typed input.  Used when a
-    /// prompt opens and after each edit, so the list is visible immediately.
     fn prime_completion(&mut self) {
         let Some(kind) = self.minibuffer.as_ref().map(|m| m.kind.clone()) else {
             return;
@@ -4501,8 +4730,6 @@ impl Editor {
         }
     }
 
-    /// Handle repeated Tab presses: keep the original candidate set even when
-    /// the inserted candidate no longer matches the shorter typed prefix.
     fn cycle_completion(&mut self, forward: bool) -> bool {
         let Some(mb) = self.minibuffer.as_mut() else {
             return false;
@@ -4524,8 +4751,6 @@ impl Editor {
                 }
             }
             None => match state.candidates.iter().position(|c| *c == current) {
-                // The shared prefix is already a complete candidate; show
-                // that candidate now and start cycling from it next time.
                 Some(index) => index,
                 None => {
                     if forward {
@@ -4536,8 +4761,6 @@ impl Editor {
                 }
             },
             _ => {
-                // Stale cycle (the text was changed outside the completion
-                // UI); fall back to a fresh completion pass.
                 return false;
             }
         };
@@ -4555,8 +4778,6 @@ impl Editor {
         true
     }
 
-    /// Ctrl-n / Ctrl-p selection.  If the current text is already a candidate
-    /// but no row is selected yet, move past it instead of no-op selecting it.
     fn select_completion(&mut self, forward: bool) -> bool {
         let Some(mb) = self.minibuffer.as_mut() else {
             return false;
@@ -4594,9 +4815,6 @@ impl Editor {
         self.cycle_completion(forward)
     }
 
-    /// Insert the shared prefix of `candidates`.  `candidates` are the exact
-    /// strings to put in the minibuffer (file names, complete paths, or
-    /// command names).
     fn offer_completions(&mut self, candidates: Vec<String>, noun: &str, advance: bool) {
         let Some(mb) = self.minibuffer.as_mut() else {
             return;
@@ -4650,6 +4868,9 @@ impl Editor {
         self.offer_completions(candidates, "commands", advance);
     }
 
+    const PATH_SEARCH_MAX_DEPTH: usize = 2;
+    const PATH_SEARCH_MAX_MATCHES: usize = 200;
+
     fn complete_path(&mut self, advance: bool) {
         let base_dir = self.buffer.dir();
         let raw = {
@@ -4673,45 +4894,59 @@ impl Editor {
             }
         };
 
-        let mut entries: Vec<(String, bool)> = Vec::new();
-        let Ok(read_dir) = fs::read_dir(&dir) else {
+        let name_needle = name_part.to_lowercase();
+        let mut candidates: Vec<String> = Vec::new();
+        let mut queue: Vec<(PathBuf, String)> = vec![(dir.clone(), dir_part.to_string())];
+        let mut depth = 0;
+        let mut unreadable = false;
+        'levels: while depth < Self::PATH_SEARCH_MAX_DEPTH && !queue.is_empty() {
+            let mut next: Vec<(PathBuf, String)> = Vec::new();
+            for (directory, prefix) in std::mem::take(&mut queue) {
+                let Ok(read_dir) = fs::read_dir(&directory) else {
+                    unreadable = depth == 0;
+                    continue;
+                };
+                let mut entries: Vec<(String, bool)> = Vec::new();
+                for entry in read_dir.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let typed = depth > 0 || name.to_lowercase().starts_with(&name_needle);
+                    let hidden = name.starts_with('.') && !name_part.starts_with('.');
+                    if typed && !hidden {
+                        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                        entries.push((name, is_dir));
+                    }
+                }
+                entries.sort();
+                for (name, is_dir) in entries {
+                    if candidates.len() >= Self::PATH_SEARCH_MAX_MATCHES {
+                        queue.clear();
+                        break 'levels;
+                    }
+                    if is_dir {
+                        next.push((directory.join(&name), format!("{prefix}{name}/")));
+                    } else {
+                        candidates.push(format!("{prefix}{name}"));
+                    }
+                }
+                if depth == 0 && (name_part.is_empty() || name_part.starts_with('.')) {
+                    if name_part.is_empty() || ".".starts_with(name_part) {
+                        candidates.push(format!("{prefix}./"));
+                    }
+                    if name_part.is_empty() || "..".starts_with(name_part) {
+                        candidates.push(format!("{prefix}../"));
+                    }
+                }
+            }
+            queue = next;
+            depth += 1;
+        }
+        if candidates.is_empty() && unreadable {
             if let Some(mb) = self.minibuffer.as_mut() {
                 mb.reset_completion();
                 mb.hint = format!("No match in {}", dir.display());
             }
             return;
-        };
-        let name_needle = name_part.to_lowercase();
-        for entry in read_dir.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.to_lowercase().starts_with(&name_needle) {
-                continue;
-            }
-            if name.starts_with('.') && !name_part.starts_with('.') {
-                continue;
-            }
-            entries.push((name, entry.path().is_dir()));
         }
-        entries.sort();
-        // `./` and `../` are offered when browsing a directory (an empty name
-        // part) or when the input starts with a dot.  They are appended after
-        // the real matches so cycling reaches the directory's own entries
-        // first.
-        if name_part.is_empty() {
-            entries.push((".".to_string(), true));
-            entries.push(("..".to_string(), true));
-        } else if name_part.starts_with('.') {
-            if ".".starts_with(name_part) {
-                entries.push((".".to_string(), true));
-            }
-            if "..".starts_with(name_part) {
-                entries.push(("..".to_string(), true));
-            }
-        }
-        let candidates: Vec<String> = entries
-            .into_iter()
-            .map(|(name, is_dir)| format!("{dir_part}{name}{}", if is_dir { "/" } else { "" }))
-            .collect();
         self.offer_completions(candidates, "candidates", advance);
     }
 
@@ -4747,8 +4982,6 @@ impl Editor {
         }
     }
 
-    /// Open the entry at point: directories become dired listings, files
-    /// become ordinary buffers.  `.` re-reads the listing, `..` moves up.
     fn dired_open(&mut self) {
         let row = self.buffer.point.row;
         let Some(entry) = self.buffer.dired_row(row).cloned() else {
@@ -4765,8 +4998,6 @@ impl Editor {
         }
     }
 
-    /// Re-read the directory listing, keeping point on the same entry when
-    /// it still exists.
     fn dired_refresh(&mut self) {
         let Some(dir) = self.buffer.dired_dir.clone() else {
             return;
@@ -4799,7 +5030,6 @@ impl Editor {
         }
     }
 
-    /// Move to the parent directory (`^` in dired).
     fn dired_parent(&mut self) {
         let Some(dir) = self.buffer.dired_dir.clone() else {
             return;
@@ -4815,7 +5045,6 @@ impl Editor {
         }
     }
 
-    /// Mark, unmark, or flag the entry at point (`m`, `u`, `d` in dired).
     fn dired_mark(&mut self, mark: char, message: &str) {
         let row = self.buffer.point.row;
         let dot_entry = self
@@ -4833,7 +5062,6 @@ impl Editor {
         self.message = message.into();
     }
 
-    /// Clear every mark and deletion flag (`U` in dired).
     fn dired_unmark_all(&mut self) {
         let mut changed = false;
         for row in 1..self.buffer.dired_entries.len() + 1 {
@@ -4853,8 +5081,6 @@ impl Editor {
         self.message = "Unmarked all".into();
     }
 
-    /// Delete the entries flagged with `d` (`x` in dired).  Asks first; the
-    /// actual deletion happens in `dired_delete_flagged`.
     fn dired_execute(&mut self) {
         let flagged = self
             .buffer
@@ -4943,9 +5169,6 @@ impl Editor {
         };
         match command {
             Some(command) => {
-                // Record the invocation so `C-x z` can repeat it by typing
-                // the same M-x sequence again.  `repeat` itself must keep
-                // the previous sequence, or it would replay its own call.
                 if command != Cmd::Repeat {
                     let mut seq = vec![Key::alt('x')];
                     seq.extend(name.chars().map(Key::ch));
@@ -4965,8 +5188,6 @@ impl Editor {
         match command {
             Cmd::FindFile => self.prompt_find_file(),
             Cmd::Dired => {
-                // List the current buffer's directory right away; inside a
-                // listing, re-list the directory itself.
                 let dir = self
                     .buffer
                     .dired_dir
@@ -4979,6 +5200,7 @@ impl Editor {
             Cmd::Quit => self.quit_request(),
             Cmd::Undo => self.undo(),
             Cmd::Redo => self.redo(),
+            Cmd::UndoTreeVisualize => self.undo_tree_visualize(),
             Cmd::GotoLine => self.prompt_goto_line(),
             Cmd::ToggleLineNumbers => {
                 self.settings.line_numbers = !self.settings.line_numbers;
@@ -5159,6 +5381,10 @@ impl Editor {
             self.list_buffers();
             return;
         }
+        if self.buffer.is_undo_tree() {
+            self.undo_tree_visualize();
+            return;
+        }
         if self.buffer.has_unsaved_changes() {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::Revert,
@@ -5255,10 +5481,8 @@ fn matching_pair(open: char, close: char) -> bool {
     )
 }
 
-/// Mode for a buffer. Dired listings and the buffer list always stay in
-/// plain-text mode regardless of the directory name.
 fn buffer_mode(buffer: &Buffer) -> Lang {
-    if buffer.dired_dir.is_some() || buffer.is_buffer_list() {
+    if buffer.dired_dir.is_some() || buffer.is_buffer_list() || buffer.is_undo_tree() {
         return Lang::Plain;
     }
     let first_line: String = buffer
@@ -5284,9 +5508,6 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-/// Emacs `case-replace`: keep the case style of the matched text.  An
-/// all-uppercase match gets an uppercase replacement, a capitalised match a
-/// capitalised one; anything else is used as typed.
 fn case_preserve(matched: &str, replacement: &str) -> String {
     let mut chars: Vec<char> = replacement.chars().collect();
     let matched: Vec<char> = matched.chars().collect();
@@ -5323,7 +5544,6 @@ fn occurrences_message(count: usize) -> String {
     )
 }
 
-/// Display width of `s`, expanding tabs at `tab_width` like the renderer.
 fn display_width(s: &str, tab_width: usize) -> usize {
     let mut width = 0;
     let mut col = 0;
@@ -5362,9 +5582,6 @@ fn common_prefix(items: &[String]) -> String {
     prefix.into_iter().collect()
 }
 
-/// The last path component, keeping the trailing slash of a directory.
-/// The minibuffer already shows the directory, and a long absolute path in
-/// the hint would hide the file names on narrow terminals.
 fn preview_name(candidate: &str) -> String {
     let is_dir = candidate.ends_with('/');
     let trimmed = candidate.trim_end_matches('/');
@@ -5526,7 +5743,7 @@ mod tests {
         let mut ed = editor("a\nb\nc\nd\ne");
         ed.handle_key(Key::ctrl('u'));
         ed.handle_key(Key::ctrl('x'));
-        ed.handle_key(Key::ctrl('x')); // C-x C-x consumes it
+        ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('n'));
         assert_eq!(ed.buffer.point.row, 1);
     }
@@ -5574,8 +5791,6 @@ mod tests {
         ed.handle_key(Key::ctrl('u'));
         ed.handle_key(Key::ch('2'));
         ed.handle_key(Key::alt('d'));
-        // Matches pressing M-d twice: point stays at the start of the kill
-        // and each kill absorbs the whitespace before the next word.
         assert_eq!(ed.buffer.text(), " three");
         assert_eq!(ed.kill_ring.current(), Some("one two"));
     }
@@ -5751,7 +5966,6 @@ mod tests {
         assert!(candidates.iter().any(|name| name.ends_with("only.txt")));
         assert!(candidates.iter().any(|name| name.ends_with("./")));
         assert!(candidates.iter().any(|name| name.ends_with("../")));
-        // With a name prefix the dot entries are filtered away.
         ed.minibuffer
             .as_mut()
             .unwrap()
@@ -5808,29 +6022,78 @@ mod tests {
     }
 
     #[test]
-    fn path_completion_completes_directories_with_a_slash() {
+    fn path_completion_offers_deeper_matches_breadth_first() {
         let dir = temp_dir();
-        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("sub/deeper")).unwrap();
         fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
+        fs::write(dir.join("sub/deeper/deep.txt"), "deep").unwrap();
         let mut ed = editor_in(&dir, "");
 
         ed.prompt_find_file();
-        ed.minibuffer.as_mut().unwrap().set_text("su");
-        ed.complete(true);
-        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
-
-        // The second Tab lists sub/'s contents (with ./ and ../); the third
-        // Tab selects the first entry.
-        ed.complete(true);
-        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
-        assert!(ed.minibuffer.as_ref().unwrap().completion.is_some());
-        ed.complete(true);
-        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/inside.txt"));
+        ed.minibuffer.as_mut().unwrap().set_text("sub/");
+        ed.prime_completion();
+        let candidates = &ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates;
+        assert_eq!(
+            candidates,
+            &[
+                "sub/inside.txt".to_string(),
+                "sub/./".to_string(),
+                "sub/../".to_string(),
+                "sub/deeper/deep.txt".to_string(),
+            ]
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn tab_cycles_siblings_before_entering_a_directory() {
+    fn path_completion_searches_below_the_typed_directory() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("a/b/c.txt"), "c").unwrap();
+        fs::write(dir.join("a/x.txt"), "x").unwrap();
+        fs::write(dir.join("a.txt"), "root").unwrap();
+        let mut ed = editor_in(&dir, "");
+
+        ed.prompt_find_file();
+        ed.minibuffer.as_mut().unwrap().set_text("a/b");
+        ed.prime_completion();
+        let candidates = &ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates;
+        assert_eq!(candidates, &["a/b/c.txt".to_string()]);
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.buffer.display_name(), "c.txt");
+
+        let mut ed = editor_in(&dir, "");
+        ed.prompt_find_file();
+        ed.minibuffer.as_mut().unwrap().set_text("a");
+        ed.prime_completion();
+        let candidates = &ed
+            .minibuffer
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap()
+            .candidates;
+        assert_eq!(candidates, &["a.txt".to_string(), "a/x.txt".to_string()]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tab_cycles_the_typed_level_before_deeper_matches() {
         let dir = temp_dir();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
@@ -5842,15 +6105,15 @@ mod tests {
         ed.complete(true);
         assert_eq!(ed.minibuffer_text().as_deref(), Some("su"));
         ed.complete(true);
-        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("sun.txt"));
         ed.complete(true);
         assert_eq!(
             ed.minibuffer_text().as_deref(),
-            Some("sun.txt"),
-            "TAB must offer the sibling before descending into sub/"
+            Some("sub/inside.txt"),
+            "TAB must offer the typed level's own match before descending into sub/"
         );
         ed.complete(true);
-        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
+        assert_eq!(ed.minibuffer_text().as_deref(), Some("sun.txt"));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -5860,31 +6123,29 @@ mod tests {
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/inside.txt"), "inside").unwrap();
         fs::write(dir.join("sun.txt"), "sun").unwrap();
+        fs::create_dir_all(dir.join("empty")).unwrap();
         let mut ed = editor_in(&dir, "");
 
         ed.prompt_find_file();
-        ed.minibuffer.as_mut().unwrap().set_text("su");
-        ed.complete(true);
-        ed.complete(true);
-        assert_eq!(ed.minibuffer_text().as_deref(), Some("sub/"));
-
+        ed.minibuffer.as_mut().unwrap().set_text("empty");
+        ed.prime_completion();
         ed.handle_key(Key::code(KeyCode::Enter));
         assert!(
             ed.minibuffer.is_none(),
             "RET on a directory closes the prompt"
         );
-        let expected = dir.join("sub");
+        let expected = dir.join("empty");
         assert_eq!(
             ed.buffer.dired_dir.as_deref(),
             Some(expected.canonicalize().unwrap().as_path()),
             "RET on a directory opens a dired listing"
         );
-        assert!(ed
-            .buffer
-            .lines
-            .iter()
-            .any(|line| line.iter().collect::<String>().contains("inside.txt")));
-        assert!(!ed.buffer.modified);
+
+        ed.prompt_find_file();
+        ed.minibuffer.as_mut().unwrap().set_text("sub");
+        ed.prime_completion();
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.buffer.display_name(), "inside.txt");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -5897,7 +6158,6 @@ mod tests {
         let mut ed = editor_in(&dir, "");
         ed.open_dired(dir.clone());
 
-        // Move to note.txt and open it.
         let note_row = ed
             .buffer
             .lines
@@ -5911,7 +6171,6 @@ mod tests {
         assert!(ed.buffer.dired_dir.is_none());
         assert_eq!(ed.buffer.display_name(), "note.txt");
 
-        // Back to the listing, then open the nested directory.
         ed.open_dired(dir.clone());
         let nested_row = ed
             .buffer
@@ -5982,7 +6241,6 @@ mod tests {
         assert!(text.contains("note.txt"));
         assert!(text.contains("sub/"));
 
-        // Inside a listing, M-x dired re-lists the same directory.
         ed.buffer.point = Point::new(0, 0);
         ed.start_mx();
         ed.minibuffer.as_mut().unwrap().set_text("dired");
@@ -6012,7 +6270,6 @@ mod tests {
         assert!(text.lines().any(|l| l.trim_end().ends_with("./")));
         assert!(text.lines().any(|l| l.trim_end().ends_with("../")));
 
-        // RET on ".." moves to the parent directory.
         while !ed.buffer.lines[ed.buffer.point.row]
             .iter()
             .collect::<String>()
@@ -6039,7 +6296,6 @@ mod tests {
         ed.open_dired(dir.clone());
         let canonical = dir.canonicalize().unwrap();
 
-        // Flag a.txt and the empty directory, then delete both with `x`.
         for target in ["a.txt", "empty-sub"] {
             let row = ed
                 .buffer
@@ -6068,14 +6324,12 @@ mod tests {
         assert!(!canonical.join("empty-sub").exists());
         assert!(canonical.join("b.txt").exists());
         assert!(ed.message.contains("Deleted 2"));
-        // The refresh cleared the flags.
         assert!(ed
             .buffer
             .lines
             .iter()
             .all(|line| line.first() != Some(&'D')));
 
-        // `m` / `u` toggle marks without deleting anything; `m` moves down.
         ed.buffer.point = Point::new(1, 0);
         ed.handle_key(Key::ch('m'));
         assert_eq!(ed.buffer.lines[1].first(), Some(&'*'));
@@ -6084,7 +6338,6 @@ mod tests {
         ed.handle_key(Key::ch('u'));
         assert_eq!(ed.buffer.lines[1].first(), Some(&' '));
 
-        // Flag and then clear everything with `U`.
         ed.handle_key(Key::ch('d'));
         ed.handle_key(Key::ch('U'));
         assert!(ed
@@ -6196,20 +6449,17 @@ mod tests {
         assert_eq!(ed.buffer_text(), before);
         assert_eq!(ed.message, "Text is read-only");
 
-        // M-x write-file must not open the prompt.
         ed.start_mx();
         ed.minibuffer.as_mut().unwrap().set_text("write-file");
         ed.handle_key(Key::code(KeyCode::Enter));
         assert!(ed.minibuffer.is_none());
         assert_eq!(ed.message, "Text is read-only");
 
-        // The C-x C-w prefix path must be refused as well.
         ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('w'));
         assert!(ed.minibuffer.is_none());
         assert_eq!(ed.message, "Text is read-only");
 
-        // Undo and save are refused too.
         ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('u'));
         assert_eq!(ed.buffer_text(), before);
@@ -6662,6 +6912,19 @@ mod tests {
     }
 
     #[test]
+    fn undo_tree_visualize_renders_each_node_as_a_branch_row() {
+        let mut ed = editor("");
+        ed.handle_key(Key::ch('a'));
+        ed.handle_key(Key::ch('b'));
+        ed.start_mx();
+        for c in "undo-tree-visualize".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.buffer_text(), "  0   root\n* 1   `-- insert +2 -0\n");
+    }
+
+    #[test]
     fn movement_keys() {
         let mut ed = editor("abc\ndef");
         ed.handle_key(Key::alt('f'));
@@ -6877,7 +7140,6 @@ mod tests {
         assert_eq!(ed.buffer.point, Point::new(1, 4));
         assert_eq!(ed.buffer.mark, Some(Point::new(0, 0)));
         assert!(ed.buffer.region().is_none());
-        // Editing keys act at point, not on the searched range.
         ed.handle_key(Key::code(KeyCode::Delete));
         assert_eq!(ed.buffer_text(), "foo bar\nfoo az");
         assert!(ed.buffer.region().is_none());
@@ -7000,8 +7262,6 @@ mod tests {
 
     #[test]
     fn raw_c_underscore_undoes() {
-        // The raw 0x1f byte reaches the editor either as C-_ (tests) or as
-        // C-7 (crossterm's mapping).  Both must undo.
         for key in [
             Key {
                 code: KeyCode::Char('\u{1f}'),
@@ -7556,7 +7816,6 @@ mod tests {
             .prompt_for_quit()
             .is_some_and(|question| question.contains("Save changes to dirty.txt")));
 
-        // Declining keeps the buffer modified and warns once more.
         ed.handle_key(Key::ch('n'));
         assert!(!ed.should_quit);
         assert!(ed
@@ -7601,8 +7860,6 @@ mod tests {
             .buffer
             .as_ref()
             .is_some_and(|buffer| buffer.text() == "x")));
-        // An unnamed hidden buffer has nowhere to be saved, so quitting
-        // discards it instead of prompting.
         ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('c'));
         assert!(ed.should_quit);
@@ -7654,8 +7911,6 @@ mod tests {
         assert!(ed.settings.truncate_lines);
         assert!(ed.view.truncate_lines);
     }
-
-    // ---------------------------------------- lines, sentences, paragraphs
 
     fn type_chars(ed: &mut Editor, text: &str) {
         for c in text.chars() {
@@ -7815,8 +8070,6 @@ mod tests {
         assert_eq!(ed.buffer.point.row, before);
     }
 
-    // ------------------------------------------------------ query replace
-
     fn start_query_replace(ed: &mut Editor, from: &str, to: &str) {
         ed.handle_key(Key::alt('%'));
         type_into_prompt(ed, from);
@@ -7932,17 +8185,13 @@ mod tests {
         assert_eq!(ed.message, "Replaced 2 occurrences");
     }
 
-    // ------------------------------------------------- isearch extensions
-
     #[test]
     fn isearch_m_c_toggles_case_sensitivity() {
         let mut ed = editor("Hello world hello");
         ed.handle_key(Key::ctrl('s'));
         type_chars(&mut ed, "hello");
-        // Smart case: a lower-case query matches "Hello" first.
         assert_eq!(ed.buffer.point, Point::new(0, 0));
         ed.handle_key(Key::alt('c'));
-        // Case-sensitive now: the first match is the lower-case "hello".
         assert_eq!(ed.buffer.point, Point::new(0, 12));
         ed.handle_key(Key::code(KeyCode::Enter));
     }
@@ -7952,10 +8201,8 @@ mod tests {
         let mut ed = editor("hello world");
         ed.handle_key(Key::ctrl('s'));
         ed.handle_key(Key::ch('h'));
-        // Point sits at the start of the one-character match.
         assert_eq!(ed.buffer.point, Point::new(0, 0));
         ed.handle_key(Key::ctrl('w'));
-        // The rest of the word at point is appended: "h" + "ello".
         let query: String = ed.search.as_ref().unwrap().query.iter().collect();
         assert_eq!(query, "hello");
         assert_eq!(ed.buffer.point, Point::new(0, 0));
@@ -7984,8 +8231,6 @@ mod tests {
         assert_eq!(ed.message, "Replaced 2 occurrences");
     }
 
-    // ------------------------------------------------------------- repeat
-
     #[test]
     fn c_x_z_repeats_the_last_command() {
         let mut ed = editor("");
@@ -7993,12 +8238,9 @@ mod tests {
         assert_eq!(ed.buffer_text(), "abc");
         ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ch('z'));
-        // Each typed character is its own command, so repeat inserts the
-        // last one again, like Emacs.
         assert_eq!(ed.buffer_text(), "abcc");
         ed.handle_key(Key::ch('z'));
         assert_eq!(ed.buffer_text(), "abccc");
-        // Any other key cancels the repeat and runs normally.
         ed.handle_key(Key::ch('q'));
         assert_eq!(ed.buffer_text(), "abcccq");
     }

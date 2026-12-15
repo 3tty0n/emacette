@@ -1,35 +1,18 @@
-//! The minibuffer: a single line prompt with Emacs-ish editing.
-
 use crate::buffer::Point;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     FindFile,
-    WriteFile {
-        then_quit: bool,
-    },
+    WriteFile { then_quit: bool },
     GotoLine,
     Mx,
-    SpellReplace {
-        start: Point,
-        end: Point,
-    },
+    SpellReplace { start: Point, end: Point },
     RectangleString,
-    /// `M-%` / `M-x query-replace`: the string to replace.  `replace_all`
-    /// selects the `replace-string` flow instead of the query loop.
-    QueryReplaceFrom {
-        replace_all: bool,
-    },
-    /// The replacement string for a query-replace / replace-string run.
-    QueryReplaceTo {
-        from: String,
-        replace_all: bool,
-    },
+    QueryReplaceFrom { replace_all: bool },
+    QueryReplaceTo { from: String, replace_all: bool },
     ZapToChar,
     SetFillColumn,
-    /// `C-x b`: choose an existing buffer, including hidden ones.
     SwitchToBuffer,
-    /// `C-x k`: choose a buffer to discard, hidden or not.
     KillBuffer,
 }
 
@@ -70,7 +53,6 @@ impl Minibuffer {
         self.input.iter().collect()
     }
 
-    /// Forget any completion cycle and its hint, e.g. after ordinary editing.
     pub fn reset_completion(&mut self) {
         self.completion = None;
         self.hint.clear();
@@ -109,7 +91,6 @@ impl Minibuffer {
         true
     }
 
-    /// Delete the word before the cursor (C-w-ish behaviour).
     pub fn delete_word_backward(&mut self) -> String {
         self.reset_completion();
         let end = self.cursor;

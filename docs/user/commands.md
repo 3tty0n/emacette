@@ -29,6 +29,13 @@ minibuffer completion, and [Spelling](spelling.md) for spell checking.
 - `undo` — undo the last change.
 - `redo` — redo the last undone change; undo works over the buffer's undo tree,
   so redo redoes within the current branch.
+- `undo-tree-visualize` — show the buffer's undo tree in a `*Undo-Tree*`
+  listing, in a split window beside the buffer's text. Moving point over a row
+  previews that node's text in the other pane; `RET` on a row moves the buffer
+  to that node; `g` refreshes; `q` closes the tab. Inside the listing, `C-n`/
+  `C-p` (or the arrow keys, with a `C-u` count) step node to node, `C-f`/`C-b`
+  (or `M-f`/`M-b`) step to a node's first child or parent, and `M-<`/`M->`
+  jump to the root or the newest node.
 - `goto-line` — move to a line number.
 - `delete-trailing-whitespace` — remove trailing spaces and tabs.
 - `search-forward` — incremental search forward.

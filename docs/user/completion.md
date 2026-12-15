@@ -18,12 +18,13 @@ above the mode line. The list updates while you type.
 - If no menu is open, `TAB` extends the input to the longest common prefix.
 - Editing, deleting, or moving the cursor resets the cycle and refreshes the
   list.
-- `RET` accepts the current input. In `find-file`, an existing typed path wins;
-  otherwise `RET` opens the highlighted candidate, so `readme` followed by
-  `RET` opens `README.md` without pressing `TAB` first. In `find-file`, `RET`
-  on an existing directory opens a [dired](dired.md) listing; in `write-file`
-  it stays in the prompt so the file name can be completed inside that
-  directory.
+- `RET` accepts the current input. In `find-file`, a typed path that names an
+  existing file wins; otherwise `RET` opens the highlighted candidate, so
+  `readme` followed by `RET` opens `README.md` and `a/b/` with `a/b/c.txt`
+  highlighted opens that file. In `find-file`, a directory whose menu has no
+  match opens a [dired](dired.md) listing; in `write-file`, `RET` on an
+  existing directory stays in the prompt so the file name can be completed
+  inside that directory.
 - `TAB` inserts the selected candidate. A unique candidate is selected with
   `TAB`, but opening a prompt does not insert it automatically.
 
@@ -32,12 +33,14 @@ above the mode line. The list updates while you type.
 - Relative paths resolve against the current buffer's directory.
 - Absolute paths and `~/` paths work.
 - `.`, `..`, and hidden files (when the input starts with `.`) are supported.
-- Directory candidates end with `/`.
-- `TAB` is breadth first: it cycles entries in the current directory before
-  entering a subdirectory, so siblings stay selectable. When browsing a
-  directory (the name part is empty), `./` and `../` are offered too, so you
-  can move up from the menu.
-- `RET` on a directory opens its [dired](dired.md) listing.
+- The search is breadth-first and recursive: files under the typed directory
+  come first, then its subdirectories' contents one level at a time, so
+  shallower matches come first. `a/b` matches `a/b/c.txt` without a trailing
+  slash. Directories are descended into rather than listed; `./` and `../`
+  (offered after a browsed directory's own matches) let you move up from the
+  menu.
+- `RET` opens the menu's highlighted candidate; a directory whose menu has no
+  match (an empty directory) opens its [dired](dired.md) listing.
 
 ### Command completion
 
@@ -49,6 +52,8 @@ above the mode line. The list updates while you type.
 
 - The minibuffer list reserves up to six rows above the mode line.
 - The selected candidate is highlighted with `>`.
+- The highlighted top hit is the default: `RET` accepts it when the typed
+  text does not resolve on its own.
 - The list scrolls to keep the selected candidate visible.
 
 ## Editor completion

@@ -1,5 +1,3 @@
-//! Static help text, shown by F1 and by `--help`.
-
 pub enum HelpLine {
     Heading(&'static str),
     Key(&'static str, &'static str),
@@ -78,6 +76,10 @@ pub static HELP: &[HelpLine] = &[
     HelpLine::Key("C-o", "open a line below point"),
     HelpLine::Key("C-/ C-_ C-x u", "undo"),
     HelpLine::Key("C-x C-r", "redo"),
+    HelpLine::Key(
+        "M-x undo-tree-visualize",
+        "show the undo tree; C-n/C-p step nodes, RET commits",
+    ),
     HelpLine::Key("C-x z", "repeat the last command (z repeats again)"),
     HelpLine::Key("M-%", "query replace"),
     HelpLine::Key("M-z", "zap to char"),
@@ -154,7 +156,6 @@ pub static HELP: &[HelpLine] = &[
     HelpLine::Text("  Global keys plus sections such as [rust] and [markdown]."),
 ];
 
-/// Plain text version for `--help`.
 pub fn plain_text() -> String {
     let mut out = String::new();
     for line in HELP {

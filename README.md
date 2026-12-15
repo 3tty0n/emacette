@@ -61,6 +61,7 @@ A few keys to get going:
 | Move to the other window | `C-x o` |
 | New / close tab | `C-x t 2` / `C-x t 0` |
 | Undo / redo | `C-/` or `C-_` / `C-x C-r` |
+| Visualize the undo tree | `M-x undo-tree-visualize` |
 | Help | `F1` |
 
 ## Features
@@ -74,7 +75,8 @@ A few keys to get going:
   `write-file`.
 - Mark and region support, a shared kill ring that combines consecutive
   kills, and undo/redo over a per-buffer undo tree, grouped into steps per
-  command.
+  command; `M-x undo-tree-visualize` shows the tree beside the text and
+  previews each node.
 - `M-%` query-replace with per-match answers (`y`/`n`/`!`/`.`/`^`), and
   `M-x replace-string` for unconditional replacement; `C-x z` repeats the
   last command.

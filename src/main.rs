@@ -39,12 +39,6 @@ enum ParsedArgs {
     },
 }
 
-/// Parse arguments without assuming they are UTF-8.
-///
-/// `std::env::args()` panics on a non-UTF-8 argument.  Paths on Unix are
-/// arbitrary bytes, and git can pass such a path to the editor, so use
-/// `args_os()` and only interpret options and `+LINE` when the argument is
-/// valid Unicode.
 fn parse_args<I>(args: I) -> Result<ParsedArgs, String>
 where
     I: IntoIterator<Item = OsString>,
@@ -71,7 +65,6 @@ where
                         continue;
                     }
                 }
-                // A lone dash is treated as a (strange) file name.
                 if text.starts_with('-') && text != "-" {
                     return Err(format!("unknown option '{text}' (try --help)"));
                 }
@@ -107,16 +100,12 @@ fn run() -> Result<i32, String> {
     }
 
     let _terminal = TerminalGuard::enter().map_err(|e| format!("terminal setup failed: {e}"))?;
-    // tmux handles its own key tables before input reaches the pane.  Keep
-    // emacette's bindings usable there, and restore tmux's bindings on exit.
     let _tmux_keys = tmux::KeyGuard::install();
     let mut stdout = io::stdout();
     let mut renderer = render::Renderer::new();
 
     let mut redraw = true;
     loop {
-        // Language servers run asynchronously.  Poll them even when the user
-        // is idle so diagnostics and completion responses can appear.
         if editor.poll_lsp() {
             redraw = true;
         }
@@ -153,9 +142,6 @@ fn run() -> Result<i32, String> {
         );
         redraw = true;
 
-        // If several keys are already buffered (fast typing, key repeat,
-        // paste), apply them all before painting once.  The renderer only
-        // repaints rows that actually differ, so this stays cheap.
         let mut coalesced = 0;
         while coalesced < 512 && !editor.should_quit {
             let more =
@@ -247,9 +233,6 @@ fn convert_key(event: KeyEvent) -> Option<Key> {
     let shift = event.modifiers.contains(KeyModifiers::SHIFT);
     let code = match event.code {
         crossterm::event::KeyCode::Char('\0') | crossterm::event::KeyCode::Null => {
-            // Ctrl-Space / Ctrl-@ arrive as NUL.  Some terminals omit the
-            // CONTROL modifier, so force it here rather than inserting a
-            // literal space.
             return Some(Key {
                 code: KeyCode::Char(' '),
                 ctrl: true,

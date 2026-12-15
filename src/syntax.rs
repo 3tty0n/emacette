@@ -1,10 +1,3 @@
-//! A small, line-oriented syntax highlighter.
-//!
-//! Each line is lexed on its own, carrying a [`LexState`] so that block
-//! comments, multi-line strings and Markdown fences survive line breaks.
-//! The renderer only asks for the lines it is about to draw, so opening a
-//! huge file stays fast.
-
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +94,6 @@ impl Lang {
         }
     }
 
-    /// Stable key used for per-language configuration sections.
     pub fn config_key(self) -> &'static str {
         match self {
             Lang::Plain => "plain",
@@ -149,7 +141,6 @@ impl Lang {
         }
     }
 
-    /// Common aliases accepted as configuration section names.
     pub fn config_aliases(self) -> &'static [&'static str] {
         match self {
             Lang::Plain => &["plain", "plaintext", "text"],
@@ -170,7 +161,6 @@ impl Lang {
         }
     }
 
-    /// Default line-comment prefix for `M-;` and similar features.
     pub fn default_comment_start(self) -> &'static str {
         match self {
             Lang::Plain
@@ -215,7 +205,6 @@ impl Lang {
         }
     }
 
-    /// Default LSP `languageId` for servers that expect one.
     pub fn lsp_language_id(self) -> &'static str {
         match self {
             Lang::Plain | Lang::GitCommit | Lang::GitRebase => "plaintext",
@@ -261,7 +250,6 @@ impl Lang {
         }
     }
 
-    /// Programming-language modes where completion at point is useful.
     pub fn is_code(self) -> bool {
         matches!(
             self,
@@ -293,7 +281,6 @@ impl Lang {
         matches!(self, Lang::Lisp)
     }
 
-    /// Modes where prose-oriented features such as spell checking make sense.
     pub fn is_prose(self) -> bool {
         matches!(
             self,
@@ -475,19 +462,16 @@ impl Span {
     }
 }
 
-/// State carried from the end of one line to the beginning of the next.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LexState {
     pub comment: u8,
     pub string: u8,
     pub triple: bool,
-    /// Number of `#` in a Rust raw string when `string == b'r'`.
     pub raw: u8,
     pub fence: u8,
     pub fence_len: u8,
     pub html_comment: bool,
     pub seen_text: bool,
-    /// FNV-1a hash of the heredoc terminator while `string == b'<'`.
     pub heredoc_hash: u64,
 }
 
@@ -536,7 +520,6 @@ pub fn lex(lang: Lang, chars: &[char], state: LexState) -> (Vec<Span>, LexState)
     }
 }
 
-/// Whether `path` lives in a directory Git uses for an in-progress rebase.
 fn is_git_rebase_dir(path: &Path) -> bool {
     path.parent()
         .and_then(|parent| parent.file_name())
@@ -546,9 +529,6 @@ fn is_git_rebase_dir(path: &Path) -> bool {
         })
         .unwrap_or(false)
 }
-
-// ---------------------------------------------------------------------------
-// helpers
 
 fn starts_with(chars: &[char], i: usize, pat: &str) -> bool {
     for (j, pc) in (i..).zip(pat.chars()) {
@@ -707,9 +687,6 @@ fn scan_block(
     (n, false, depth.min(255) as u8)
 }
 
-// ---------------------------------------------------------------------------
-// generic code lexer
-
 #[derive(Clone, Copy)]
 struct Quote {
     ch: char,
@@ -758,23 +735,14 @@ struct CodeSpec {
     python: bool,
     shell: bool,
     hash_needs_space: bool,
-    /// Match keywords and constants without regard to case (SQL, PHP, CMake).
     case_insensitive: bool,
-    /// Highlight any identifier that starts with an uppercase letter as a type.
     upper_types: bool,
-    /// Give the name after `def`/`class`/`module` a distinct colour.
     def_pending: bool,
-    /// Highlight `:symbol` / `:atom` as a constant.
     symbols: bool,
-    /// Highlight `@name` as a preprocessor-ish token (Ruby ivars, Zig builtins).
     at_word: bool,
-    /// Lua long brackets: `[[...]]`, `--[[...]]` and `[=[...]=]`.
     lua: bool,
-    /// Nix indented strings: `''...''`.
     nix: bool,
-    /// Zig multiline strings (`\\` at the start of a line).
     zig: bool,
-    /// HCL/Dockerfile heredocs: `<<EOF` ... `EOF`.
     heredoc: bool,
 }
 
@@ -2591,7 +2559,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
     let mut spans: Vec<Span> = Vec::new();
     let mut i = 0usize;
 
-    // Resume a heredoc body.
     if state.string == b'<' {
         if heredoc_terminator(chars, state) {
             spans.push(Span::new(0, n, Tok::Meta));
@@ -2604,7 +2571,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
         return (spans, state);
     }
 
-    // Resume a Lua long-bracket string.
     if spec.lua && state.string == b'[' {
         if let Some(end) = find_long_close(chars, 0, state.raw) {
             spans.push(Span::new(0, end, Tok::String));
@@ -2617,7 +2583,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
         }
     }
 
-    // Resume a Nix indented string.
     if spec.nix && state.string == b'\'' {
         let (end, closed) = scan_nix_indented(chars, 0);
         spans.push(Span::new(0, end, Tok::String));
@@ -2628,7 +2593,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
         i = end;
     }
 
-    // Resume a block comment from the previous line.
     if state.comment > 0 {
         if spec.lua {
             let level = state.comment - 1;
@@ -2654,7 +2618,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
         }
     }
 
-    // Resume a multi-line string.
     if state.string == b'r' {
         let (end, closed) = scan_raw_string(chars, 0, state.raw);
         spans.push(Span::new(0, end, Tok::String));
@@ -2685,7 +2648,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             continue;
         }
 
-        // Lua long comments start with `--[[`.
         if spec.lua && starts_with(chars, i, "--") {
             if let Some((level, content)) = long_bracket_open(chars, i + 2) {
                 if let Some(end) = find_long_close(chars, content, level) {
@@ -2699,8 +2661,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // block comment start (checked before line comments so `#[[` and
-        // `--[[` style openers win over their shorter line-comment prefixes)
         if let Some((open, close, nested)) = spec.block_comment {
             let line_start = || chars[..i].iter().all(|ch| ch.is_whitespace());
             if starts_with(chars, i, open) && (!open.starts_with('=') || line_start()) {
@@ -2716,7 +2676,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // line comments
         let mut line_comment = false;
         for lc in spec.line_comments {
             if starts_with(chars, i, lc) {
@@ -2727,7 +2686,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
                         continue;
                     }
                     if attribute {
-                        // PHP 8 attributes (`#[...]`) are not comments.
                         spans.push(Span::new(i, n, Tok::Preproc));
                         return (spans, state);
                     }
@@ -2741,19 +2699,16 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             break;
         }
 
-        // C preprocessor
         if spec.preproc && c == '#' && chars[..i].iter().all(|ch| ch.is_whitespace()) {
             spans.push(Span::new(i, n, Tok::Preproc));
             break;
         }
 
-        // Rust attributes
         if spec.rust_raw && c == '#' && i + 1 < n && matches!(chars[i + 1], '[' | '!') {
             spans.push(Span::new(i, n, Tok::Preproc));
             break;
         }
 
-        // Lua long-bracket strings: [[...]], [=[...]=]
         if spec.lua && c == '[' {
             if let Some((level, content)) = long_bracket_open(chars, i) {
                 if let Some(end) = find_long_close(chars, content, level) {
@@ -2768,7 +2723,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // Nix indented strings: ''...''
         if spec.nix && starts_with(chars, i, "''") {
             let (end, closed) = scan_nix_indented(chars, i + 2);
             spans.push(Span::new(i, end, Tok::String));
@@ -2780,13 +2734,11 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             continue;
         }
 
-        // Zig multiline strings are made of `\\`-prefixed lines.
         if spec.zig && starts_with(chars, i, "\\\\") {
             spans.push(Span::new(i, n, Tok::String));
             return (spans, state);
         }
 
-        // Rust raw strings: r"..." / r#"..."# / br#"..."#
         if spec.rust_raw && (c == 'r' || (c == 'b' && i + 1 < n && chars[i + 1] == 'r')) {
             let r = if c == 'b' { i + 1 } else { i };
             let mut j = r + 1;
@@ -2807,7 +2759,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // char literals (C/Rust/Go/Zig/Haskell)
         if spec.char_literal && c == '\'' {
             if let Some(end) = scan_char_literal(chars, i) {
                 spans.push(Span::new(i, end, Tok::String));
@@ -2816,7 +2767,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // strings
         if let Some(q) = spec.quotes.iter().find(|q| q.ch == c) {
             let triple = spec.triple_quotes
                 && (c == '"' || c == '\'')
@@ -2837,7 +2787,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             continue;
         }
 
-        // HCL / Dockerfile heredocs: <<EOF ... EOF and <<-EOF ... EOF.
         if spec.heredoc {
             if let Some((hash, indented)) = start_heredoc(chars, i) {
                 spans.push(Span::new(i, n, Tok::String));
@@ -2848,7 +2797,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // Python decorators
         if spec.python && c == '@' {
             let mut j = i + 1;
             while j < n && (is_ident_continue(chars[j]) || chars[j] == '.') {
@@ -2861,7 +2809,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // Ruby instance variables / Zig builtins: @name
         if spec.at_word && c == '@' {
             let mut j = i + 1;
             if j < n && chars[j] == '@' {
@@ -2876,7 +2823,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // Ruby symbols / Elixir atoms: :name
         if spec.symbols && c == ':' && i + 1 < n && is_ident_start(chars[i + 1]) {
             let end = scan_ident(chars, i + 1);
             spans.push(Span::new(i, end, Tok::Constant));
@@ -2884,7 +2830,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             continue;
         }
 
-        // shell variables
         if spec.shell && c == '$' {
             if let Some(end) = scan_dollar_var(chars, i) {
                 spans.push(Span::new(i, end, Tok::Preproc));
@@ -2893,7 +2838,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             }
         }
 
-        // numbers
         if c.is_ascii_digit() {
             let end = scan_number(chars, i);
             spans.push(Span::new(i, end, Tok::Number));
@@ -2901,7 +2845,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             continue;
         }
 
-        // identifiers / keywords
         if is_ident_start(c) {
             let end = scan_ident(chars, i);
             let word: String = chars[i..end].iter().copied().collect();
@@ -2953,7 +2896,6 @@ fn lex_code(chars: &[char], mut state: LexState, spec: &CodeSpec) -> (Vec<Span>,
             continue;
         }
 
-        // operators (grouped)
         if is_operator(c) {
             let mut j = i + 1;
             while j < n && is_operator(chars[j]) {
@@ -3044,10 +2986,6 @@ fn heredoc_hash(chars: &[char]) -> u64 {
     hash
 }
 
-/// Parse `<<EOF` / `<<-EOF`, returning the terminator hash and whether the
-/// closing marker may be indented.
-/// Parse `<<EOF` / `<<-EOF` / `<<<EOF` (PHP heredoc), returning the
-/// terminator hash and whether the closing marker may be indented.
 fn start_heredoc(chars: &[char], start: usize) -> Option<(u64, bool)> {
     if !starts_with(chars, start, "<<") {
         return None;
@@ -3056,7 +2994,6 @@ fn start_heredoc(chars: &[char], start: usize) -> Option<(u64, bool)> {
     let mut j = start + 2;
     let mut indented = false;
     if j < n && chars[j] == '<' {
-        // PHP heredoc / nowdoc.
         indented = true;
         j += 1;
     }
@@ -3160,9 +3097,6 @@ fn is_operator(c: char) -> bool {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Markdown
-
 fn lex_markdown(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     let n = chars.len();
     let text: String = chars.iter().copied().collect();
@@ -3205,7 +3139,6 @@ fn lex_markdown(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
         return (spans, state);
     }
 
-    // list bullets
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
         spans.push(Span::new(indent, indent + 1, Tok::Meta));
     } else {
@@ -3215,7 +3148,6 @@ fn lex_markdown(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
         }
     }
 
-    // inline markup
     let mut i = 0;
     while i < n {
         match chars[i] {
@@ -3267,9 +3199,6 @@ fn lex_markdown(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     (spans, state)
 }
 
-// ---------------------------------------------------------------------------
-// Git commit messages, interactive rebase todo lists, and diffs
-
 fn lex_gitcommit(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     let n = chars.len();
     let text: String = chars.iter().copied().collect();
@@ -3290,7 +3219,6 @@ fn lex_gitcommit(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     if !state.seen_text {
         spans.push(Span::new(0, n, Tok::Heading));
     } else if let Some((byte_colon, _)) = text.char_indices().find(|(_, c)| *c == ':') {
-        // Highlight trailers such as "Signed-off-by:".
         let head = &text[..byte_colon];
         if head.chars().count() < 40
             && head
@@ -3367,7 +3295,6 @@ fn lex_git_rebase(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
     }
     spans.push(Span::new(command_start, i, Tok::Keyword));
 
-    // `exec` runs the rest of the line as a shell command.
     if command == "exec" || command == "x" {
         let start = skip_spaces(chars, i);
         if start < n {
@@ -3388,8 +3315,6 @@ fn lex_git_rebase(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
     let mut next = skip_spaces(chars, i);
     let mut target_done = false;
 
-    // `fixup -C <commit>` and `merge -C <commit>` take an option before the
-    // target.  A merge still names a label after the commit.
     if matches!(command.as_str(), "fixup" | "f" | "merge" | "m") {
         let end = token_end(chars, next);
         let option = text_of(chars, next, end);
@@ -3416,12 +3341,10 @@ fn lex_git_rebase(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
     }
 
     if matches!(command.as_str(), "drop" | "d") {
-        // Dropped commits are shown like killed lines in Magit.
         if next < n {
             spans.push(Span::new(next, n, Tok::Comment));
         }
     } else if next < n && chars[next] == '#' {
-        // Git 2.50+ separates the description with `# `; it is not a comment.
         spans.push(Span::new(next, next + 1, Tok::Comment));
     }
 
@@ -3459,9 +3382,6 @@ fn lex_diff(chars: &[char]) -> Vec<Span> {
     kind.map(|k| vec![Span::new(0, n, k)]).unwrap_or_default()
 }
 
-// ---------------------------------------------------------------------------
-// JSON / TOML / YAML
-
 #[derive(Clone, Copy)]
 enum Structured {
     Json,
@@ -3492,7 +3412,6 @@ fn lex_structured(chars: &[char], state: LexState, kind: Structured) -> (Vec<Spa
     let comment_at = spans.first().map(|s| s.start).unwrap_or(n);
     let mut i = 0;
 
-    // TOML table header
     if matches!(kind, Structured::Toml) {
         let t = text.trim_start();
         if t.starts_with('[') {
@@ -3572,15 +3491,11 @@ fn lex_structured(chars: &[char], state: LexState, kind: Structured) -> (Vec<Spa
     (spans, state)
 }
 
-// ---------------------------------------------------------------------------
-// Makefile
-
 fn lex_makefile(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
     let n = chars.len();
     let mut spans = Vec::new();
     let mut i = 0;
 
-    // Comment (a '#' starts a comment unless it is inside a variable reference).
     while i < n {
         if chars[i] == '#' {
             spans.push(Span::new(i, n, Tok::Comment));
@@ -3607,7 +3522,6 @@ fn lex_makefile(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
         return (spans, state);
     }
 
-    // Variable assignment?
     if let Some(eq) = find_char(chars, '=', limit) {
         let lhs: String = chars[..eq].iter().copied().collect();
         let lhs_trim = lhs.trim();
@@ -3622,7 +3536,6 @@ fn lex_makefile(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
         }
     }
 
-    // Target line: "name: deps"
     if let Some(colon) = find_char(chars, ':', limit) {
         let target = text_of(chars, 0, colon);
         let trimmed = target.trim();
@@ -3652,9 +3565,6 @@ fn text_of(chars: &[char], start: usize, end: usize) -> String {
     }
     chars[start..end].iter().copied().collect()
 }
-
-// ---------------------------------------------------------------------------
-// HTML / CSS
 
 fn lex_html(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     let n = chars.len();
@@ -3807,9 +3717,6 @@ fn lex_css(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     (spans, state)
 }
 
-// ---------------------------------------------------------------------------
-// Dockerfile
-
 const DOCKERFILE_INSTRUCTIONS: &[&str] = &[
     "FROM",
     "RUN",
@@ -3952,9 +3859,6 @@ fn lex_dockerfile(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) 
     (spans, state)
 }
 
-// ---------------------------------------------------------------------------
-// INI / .env
-
 fn lex_ini(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
     let n = chars.len();
     let mut spans = Vec::new();
@@ -4050,9 +3954,6 @@ fn lex_ini(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
     (spans, state)
 }
 
-// ---------------------------------------------------------------------------
-// LaTeX
-
 fn is_escaped(chars: &[char], index: usize) -> bool {
     let mut backslashes = 0;
     let mut i = index;
@@ -4092,7 +3993,6 @@ fn lex_latex(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     let mut spans = Vec::new();
     let mut i = 0;
 
-    // Verbatim-like environments continue until \end{...}.
     if state.string == b'v' {
         if let Some(start) = find_seq(chars, 0, "\\end{") {
             let mut end = start + 5;
@@ -4108,7 +4008,6 @@ fn lex_latex(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
         }
     }
 
-    // Display math carried over from the previous line.
     if state.comment > 0 {
         let close = match state.comment {
             1 => "$$",
@@ -4269,9 +4168,6 @@ fn lex_latex(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
     (spans, state)
 }
 
-// ---------------------------------------------------------------------------
-// reStructuredText and AsciiDoc
-
 fn lex_rst(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
     let n = chars.len();
     let text: String = chars.iter().copied().collect();
@@ -4282,7 +4178,6 @@ fn lex_rst(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
         return (spans, state);
     }
 
-    // Section underlines and overlines are runs of a single punctuation char.
     let adornments = "=-~^\"'`#*+:.!";
     let first = trimmed.chars().next().unwrap_or(' ');
     if trimmed.chars().count() >= 2
@@ -4312,7 +4207,6 @@ fn lex_rst(chars: &[char], state: LexState) -> (Vec<Span>, LexState) {
         spans.push(Span::new(indent, indent + 1, Tok::Meta));
     }
 
-    // Field lists: `:name: value`.
     if chars.get(indent) == Some(&':') {
         if let Some(close) = find_seq(chars, indent + 1, ":") {
             spans.push(Span::new(indent, close + 1, Tok::Type));
@@ -4436,7 +4330,6 @@ fn lex_asciidoc(chars: &[char], mut state: LexState) -> (Vec<Span>, LexState) {
         }
     }
 
-    // List bullets.
     let bullet_end = {
         let c = chars.get(indent).copied().unwrap_or(' ');
         if matches!(c, '*' | '-' | '.' | '+') && chars.get(indent + 1) == Some(&' ') {

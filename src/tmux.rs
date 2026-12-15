@@ -1,13 +1,3 @@
-//! tmux integration: give emacette's key bindings priority inside a pane.
-//!
-//! tmux handles its root and prefix key tables before forwarding input to the
-//! pane.  A root binding such as `C-y` (often used for clipboard paste) would
-//! otherwise make the editor's own `C-y` unreachable.  While emacette runs we
-//! temporarily wrap root-table bindings so that they are forwarded to the
-//! active pane when that pane is running emacette, and leave the original
-//! binding in effect elsewhere.  The original bindings and prefix settings are
-//! restored when the editor exits.
-
 use std::env;
 use std::process::{Command, Output};
 
@@ -35,11 +25,6 @@ pub struct KeyGuard {
 }
 
 impl KeyGuard {
-    /// Install temporary forwarding bindings when running inside tmux.
-    ///
-    /// Failures are deliberately ignored: tmux may be unavailable from the
-    /// pane, or the server may reject a particular binding, and that must not
-    /// prevent the editor from starting.
     pub fn install() -> Self {
         let mut guard = Self::default();
         if env::var_os("TMUX").is_none() || keys_disabled() {
@@ -53,9 +38,6 @@ impl KeyGuard {
             if let Some(bindings) = root_bindings() {
                 let condition = forwarding_condition(&pane_command);
                 for binding in bindings {
-                    // A crashed previous instance may have left a forwarding
-                    // binding behind.  It already does the right thing, so do
-                    // not wrap it again.
                     if binding.command.contains(MARKER) {
                         continue;
                     }
@@ -208,16 +190,12 @@ fn forwarding_condition(pane_command: &str) -> String {
 
 fn forward_command(key: &str) -> String {
     if key == "Any" {
-        // With no explicit key, send-keys forwards the key that triggered
-        // the binding.
         "send-keys".to_string()
     } else {
         format!("send-keys {key}")
     }
 }
 
-/// Read the effective value of a session option and remember whether it was
-/// set locally (rather than inherited from the global value).
 fn option_value(name: &str) -> Option<(Option<String>, String)> {
     let local = tmux_text(&["show-options", "-v", name]).unwrap_or_default();
     let global = tmux_text(&["show-options", "-gv", name]).unwrap_or_default();
@@ -246,9 +224,6 @@ fn normalize_key(key: &str) -> String {
     }
 }
 
-/// Keys handled by the editor without first pressing a prefix.  A tmux prefix
-/// using one of them must be disabled while emacette is active, or the key
-/// never reaches the editor.
 const EDITOR_KEYS: &[&str] = &[
     "c-a",
     "c-b",

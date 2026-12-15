@@ -1,5 +1,3 @@
-//! Headless integration tests that drive the editor exactly like a user would.
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emacette::config::Config;
 use emacette::editor::Editor;
 use emacette::key::{Key, KeyCode};
+use emacette::render;
 use emacette::syntax::{Lang, Tok};
 
 fn temp_dir() -> PathBuf {
@@ -63,11 +62,9 @@ fn buffer_list_lists_hidden_buffers() {
     fs::write(&a, "aaa").unwrap();
     fs::write(&b, "bbb").unwrap();
     let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
-    // Open a second file so its buffer is hidden but alive.
     press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
     type_text(&mut ed, b.to_str().unwrap());
     press(&mut ed, &[ENTER]);
-    // Open the buffer list; it should show both buffers.
     press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
     let text = ed.buffer_text();
     assert!(text.contains("a.txt"), "list shows the first buffer");
@@ -83,15 +80,12 @@ fn buffer_list_ret_opens_the_selected_buffer() {
     fs::write(&a, "aaa").unwrap();
     fs::write(&b, "bbb").unwrap();
     let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
-    // Open b.txt so both buffers are alive; b.txt becomes the live buffer.
     press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
     type_text(&mut ed, b.to_str().unwrap());
     press(&mut ed, &[ENTER]);
     assert!(!ed.buffer.is_buffer_list());
-    // Open the list; the live buffer (b.txt) is on the first row, a.txt second.
     press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
     assert!(ed.buffer.is_buffer_list());
-    // Move down to the a.txt row and press RET.
     press(&mut ed, &[Key::code(KeyCode::Down)]);
     press(&mut ed, &[ENTER]);
     assert!(!ed.buffer.is_buffer_list(), "RET on a row leaves the list");
@@ -115,10 +109,8 @@ fn buffer_list_q_closes_the_tab() {
     let a = dir.join("a.txt");
     fs::write(&a, "aaa").unwrap();
     let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
-    // Open a second tab so there are two tabs; q should close the current one.
     press(&mut ed, &[Key::ctrl('x'), Key::ch('t'), Key::ch('2')]);
     assert!(ed.tab_count() > 1);
-    // Open the buffer list in this tab.
     press(&mut ed, &[Key::ctrl('x'), Key::ctrl('b')]);
     assert!(ed.buffer.is_buffer_list());
     let tabs_before = ed.tab_count();
@@ -215,6 +207,75 @@ fn minibuffer_cancel_keeps_state() {
     assert!(ed.minibuffer.is_none());
     assert_eq!(ed.buffer_text(), "body");
     assert!(ed.buffer.path.is_none());
+}
+
+#[test]
+fn m_x_ret_runs_the_top_hit_of_an_ambiguous_prefix() {
+    let mut ed = editor("");
+    type_text(&mut ed, "hello");
+    press(&mut ed, &[Key::alt('x')]);
+    type_text(&mut ed, "und");
+    press(&mut ed, &[ENTER]);
+    assert_eq!(ed.buffer_text(), "", "the top hit ran");
+    assert_eq!(ed.message, "Undo");
+}
+
+#[test]
+fn m_x_ret_on_an_empty_prompt_runs_the_first_command() {
+    let mut ed = editor("");
+    press(&mut ed, &[Key::alt('x')]);
+    press(&mut ed, &[ENTER]);
+    assert!(ed.minibuffer.is_some());
+    assert_eq!(ed.minibuffer.as_ref().unwrap().prompt, "Find file: ");
+}
+
+#[test]
+fn m_x_ret_still_runs_a_typed_command_name() {
+    let mut ed = editor("one\ntwo\n");
+    press(&mut ed, &[Key::alt('x')]);
+    type_text(&mut ed, "toggle-line-numbers");
+    press(&mut ed, &[ENTER]);
+    assert!(!ed.view.line_numbers, "the typed command ran");
+}
+
+#[test]
+fn switch_to_buffer_ret_runs_the_highlighted_top_hit() {
+    let dir = temp_dir();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, "aaa").unwrap();
+    fs::write(&b, "bbb").unwrap();
+    let mut ed = Editor::from_text("aaa", Some(a), Config::default());
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
+    type_text(&mut ed, b.to_str().unwrap());
+    press(&mut ed, &[ENTER]);
+    assert_eq!(ed.buffer.display_name(), "b.txt");
+    press(&mut ed, &[Key::ctrl('x'), Key::ch('b')]);
+    press(&mut ed, &[ENTER]);
+    assert_eq!(ed.buffer.display_name(), "a.txt", "RET runs the top hit");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn kill_buffer_ret_runs_the_highlighted_top_hit() {
+    let dir = temp_dir();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, "aaa").unwrap();
+    fs::write(&b, "bbb").unwrap();
+    let mut ed = Editor::from_text("aaa", Some(a), Config::default());
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('f')]);
+    type_text(&mut ed, b.to_str().unwrap());
+    press(&mut ed, &[ENTER]);
+    press(&mut ed, &[Key::ctrl('x'), Key::ch('k')]);
+    press(&mut ed, &[ENTER]);
+    assert_eq!(ed.buffer.display_name(), "b.txt", "the live buffer stays");
+    assert!(
+        ed.message.contains("a.txt") && ed.message.contains("killed"),
+        "the top hit was killed: {}",
+        ed.message
+    );
+    fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -319,7 +380,6 @@ fn git_commit_abort_discards_and_exits_nonzero() {
     press(&mut ed, &[Key::ch('y')]);
     assert!(ed.should_quit);
     assert_eq!(ed.exit_code, 1);
-    // The file on disk must still contain the template only.
     assert_eq!(fs::read_to_string(&path).unwrap(), "# template\n");
 }
 
@@ -377,4 +437,178 @@ fn japanese_editing_and_kill_ring() {
     assert_eq!(ed.buffer_text(), "日本語スト");
     press(&mut ed, &[Key::ctrl('y')]);
     assert_eq!(ed.buffer_text(), "日本語のテスト");
+}
+
+fn run_m_x(editor: &mut Editor, name: &str) {
+    press(editor, &[Key::alt('x')]);
+    type_text(editor, name);
+    press(editor, &[ENTER]);
+}
+
+fn open_undo_tree(editor: &mut Editor) {
+    run_m_x(editor, "undo-tree-visualize");
+}
+
+#[test]
+fn undo_tree_visualize_opens_the_listing() {
+    let mut ed = editor("");
+    type_text(&mut ed, "ab");
+    open_undo_tree(&mut ed);
+    assert!(
+        ed.buffer.is_undo_tree(),
+        "M-x undo-tree-visualize opens *Undo-Tree*"
+    );
+    assert_eq!(ed.buffer.display_name(), "*Undo-Tree*");
+    let text = ed.buffer_text();
+    assert!(text.contains("root"), "the listing shows the root node");
+    assert!(
+        text.contains("insert +2 -0"),
+        "the listing describes the change"
+    );
+    let row = ed.buffer.point.row;
+    assert!(
+        ed.buffer.lines[row].first() == Some(&'*'),
+        "the current node's row is marked"
+    );
+}
+
+#[test]
+fn undo_tree_visualize_is_read_only() {
+    let mut ed = editor("hello");
+    type_text(&mut ed, " world");
+    open_undo_tree(&mut ed);
+    let before = ed.buffer_text();
+    type_text(&mut ed, "XYZ");
+    assert_eq!(
+        ed.buffer_text(),
+        before,
+        "typing does not modify the listing"
+    );
+    assert!(ed.message.contains("read-only") || ed.message.is_empty());
+}
+
+#[test]
+fn undo_tree_visualize_ret_jumps_the_source_buffer() {
+    let mut ed = editor("");
+    type_text(&mut ed, "ab");
+    press(&mut ed, &[Key::ctrl('/')]);
+    type_text(&mut ed, "cd");
+    open_undo_tree(&mut ed);
+    assert!(ed.buffer.is_undo_tree());
+    assert_eq!(ed.buffer.point.row, 2);
+    press(&mut ed, &[Key::ctrl('p')]);
+    assert_eq!(ed.buffer.point.row, 1);
+    press(&mut ed, &[ENTER]);
+    assert!(!ed.buffer.is_undo_tree(), "RET on a row leaves the listing");
+    assert_eq!(
+        ed.buffer_text(),
+        "ab",
+        "the source buffer shows the old node"
+    );
+    assert_eq!(ed.buffer.display_name(), "*scratch*");
+}
+
+#[test]
+fn undo_tree_visualize_g_refreshes_without_losing_point() {
+    let mut ed = editor("");
+    type_text(&mut ed, "ab");
+    open_undo_tree(&mut ed);
+    let row = ed.buffer.point.row;
+    assert_eq!(row, 1, "point starts on the current node's row");
+    press(&mut ed, &[Key::ch('g')]);
+    assert!(ed.buffer.is_undo_tree(), "g stays in the listing");
+    assert_eq!(ed.buffer.point.row, row, "g keeps point on the same node");
+}
+
+#[test]
+fn undo_tree_visualize_q_closes_the_tab() {
+    let dir = temp_dir();
+    let a = dir.join("a.txt");
+    fs::write(&a, "aaa").unwrap();
+    let mut ed = Editor::from_text("aaa", Some(a.clone()), Config::default());
+    press(&mut ed, &[Key::ctrl('x'), Key::ch('t'), Key::ch('2')]);
+    assert!(ed.tab_count() > 1);
+    type_text(&mut ed, "b");
+    open_undo_tree(&mut ed);
+    assert!(ed.buffer.is_undo_tree());
+    let tabs_before = ed.tab_count();
+    press(&mut ed, &[Key::ch('q')]);
+    assert_eq!(ed.tab_count(), tabs_before - 1, "q closes the tab");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn undo_tree_visualize_from_inside_a_listing_relists() {
+    let mut ed = editor("");
+    type_text(&mut ed, "ab");
+    open_undo_tree(&mut ed);
+    assert!(ed.buffer.is_undo_tree());
+    open_undo_tree(&mut ed);
+    assert!(ed.buffer.is_undo_tree());
+    assert!(ed.buffer_text().contains("insert +2 -0"));
+}
+
+#[test]
+fn undo_tree_visualize_opens_beside_the_source_text() {
+    let mut ed = editor("");
+    type_text(&mut ed, "ab");
+    press(&mut ed, &[Key::ctrl('/')]);
+    type_text(&mut ed, "cd");
+    open_undo_tree(&mut ed);
+    assert_eq!(ed.windows.len(), 2, "the tree opens beside the text");
+    assert!(ed.buffer.is_undo_tree());
+    let frame = render::render(&mut ed, 80, 10);
+    assert!(frame.output.contains("cd"), "the text pane shows the node");
+    press(&mut ed, &[Key::ctrl('p')]);
+    assert_eq!(ed.buffer.point.row, 1);
+    let frame = render::render(&mut ed, 80, 10);
+    assert!(
+        frame.output.contains("ab"),
+        "the text pane follows the point"
+    );
+}
+
+#[test]
+fn undo_tree_visualize_falls_back_to_one_window_when_narrow() {
+    let mut ed = editor("");
+    type_text(&mut ed, "ab");
+    ed.view.width = 20;
+    open_undo_tree(&mut ed);
+    assert_eq!(ed.windows.len(), 1, "a narrow terminal keeps one window");
+    assert!(ed.buffer.is_undo_tree());
+    assert!(ed.buffer_text().contains("insert +2 -0"));
+}
+
+#[test]
+fn undo_tree_navigation_steps_node_to_node() {
+    let mut ed = editor("");
+    type_text(&mut ed, "ab");
+    press(&mut ed, &[Key::ctrl('f')]);
+    type_text(&mut ed, "cd");
+    press(&mut ed, &[Key::ctrl('/')]);
+    press(&mut ed, &[Key::ctrl('f')]);
+    type_text(&mut ed, "ef");
+    open_undo_tree(&mut ed);
+    assert_eq!(ed.buffer.point.row, 3);
+    press(&mut ed, &[Key::ctrl('p')]);
+    assert_eq!(ed.buffer.point.row, 2);
+    press(&mut ed, &[Key::ctrl('b')]);
+    assert_eq!(ed.buffer.point.row, 1);
+    press(&mut ed, &[Key::ctrl('f')]);
+    assert_eq!(ed.buffer.point.row, 2);
+    press(&mut ed, &[Key::alt('b')]);
+    assert_eq!(ed.buffer.point.row, 1);
+    press(&mut ed, &[Key::alt('f')]);
+    assert_eq!(ed.buffer.point.row, 2);
+    press(&mut ed, &[Key::alt('>')]);
+    assert_eq!(ed.buffer.point.row, 3);
+    press(&mut ed, &[Key::alt('<')]);
+    assert_eq!(ed.buffer.point.row, 0);
+    press(&mut ed, &[Key::ctrl('n')]);
+    assert_eq!(ed.buffer.point.row, 1);
+    let frame = render::render(&mut ed, 80, 10);
+    assert!(
+        frame.output.contains("ab"),
+        "the text pane follows the step"
+    );
 }

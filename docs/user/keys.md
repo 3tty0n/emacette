@@ -103,6 +103,13 @@ scroll position. `C-x C-f` opens a file in the current pane. See
 - `C-o` — open a line below point.
 - `C-/`, `C-_`, or `C-x u` — undo; `C-x C-r` (or `M-x redo`) redoes. Undo walks a
   per-buffer undo tree, so redo redoes within the current branch.
+- `M-x undo-tree-visualize` — show the undo tree in a `*Undo-Tree*` listing,
+  split beside the buffer's text. Moving point over a row previews that node's
+  text in the other pane; `RET` on a row moves the buffer to that node, `g`
+  refreshes, and `q` closes the tab. Inside the listing, `C-n`/`C-p` (or the
+  arrow keys, with a `C-u` count) step node to node in tree order, `C-f`/`C-b`
+  (or `M-f`/`M-b`) step to a node's first child or parent, and `M-<`/`M->`
+  jump to the root or the newest node.
 - `C-x z` — repeat the last command; type `z` again to repeat it more times.
 - `M-%` — query replace (see below).
 - `M-z` — zap to char: kill through the next occurrence of a character.
@@ -194,8 +201,9 @@ See [Rectangles](rectangles.md) for details and examples.
 - `TAB` / `S-TAB` — select or cycle candidates.
 - Candidate matching ignores case (`readme` matches `README.md`); accepting a
   candidate inserts its actual spelling.
-- `RET` — accept. In `find-file`, an existing typed path wins; otherwise the
-  highlighted candidate is opened.
+- `RET` — accept. When the typed text does not name its own target, the
+  menu's highlighted top hit is accepted instead: `find-file` opens it, and
+  `M-x`, `switch-to-buffer`, and `kill-buffer` run it.
 - `C-g` — cancel.
 - `C-p` / `C-n` or `Up` / `Down` — select completion candidates when the menu is open; otherwise move through history.
 - `M-p` / `M-n` — move through history even while the menu is open.

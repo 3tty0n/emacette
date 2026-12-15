@@ -156,6 +156,15 @@ into one undo step and optionally coalesces consecutive inserts or deletes.
 - **Undo groups** are built by `begin_command` / `end_command`. A group stores
   the before/after points and the changed line ranges. Undo/redo swaps the
   stored text and restores the point.
+- **Undo-tree visualization.** `M-x undo-tree-visualize` renders the tree as
+  depth-first rows (`Buffer::undo_tree_rows`) in a generated `*Undo-Tree*`
+  listing, split beside the source buffer so the file state stays visible.
+  Moving point over a row previews that node: the source buffer moves to it
+  (`Buffer::goto_undo_node`, applying the groups between the current state and
+  the target in reverse going up and forward going down) and the text pane
+  follows. `C-n`/`C-p` (or the arrow keys) step node to node, `C-f`/`C-b` (or
+  `M-f`/`M-b`) step to a child or parent via the listing's row-to-parent
+  snapshot, and `RET` commits the move.
 - **Change tracking** bumps `version` and lowers `dirty_from` so the highlighter
   knows where to resume. `sync_highlighter` consumes `dirty_from` and resets it
   to `usize::MAX`.

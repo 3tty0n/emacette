@@ -1,9 +1,3 @@
-//! Lightweight English spelling checks for prose modes.
-//!
-//! The checker reads a plain word list or a hunspell `.dic` file.  It uses the
-//! syntax spans from the editor so LaTeX commands, Markdown code, comments and
-//! math are skipped.
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,9 +11,6 @@ pub struct SpellChecker {
 }
 
 impl SpellChecker {
-    /// Load an explicit dictionary, `$EMACETTE_DICT` (or the legacy
-    /// `$NANO_EMACS_DICT`), or a common English word list / hunspell
-    /// dictionary.
     pub fn load(explicit: Option<&str>) -> Option<Self> {
         let path = explicit
             .map(expand_path)
@@ -32,7 +23,6 @@ impl SpellChecker {
                     .filter(|path| path.is_file())
             })
             .or_else(|| {
-                // Migration fallback from the old project name.
                 std::env::var("NANO_EMACS_DICT")
                     .ok()
                     .filter(|value| !value.is_empty())

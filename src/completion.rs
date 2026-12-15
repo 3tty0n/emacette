@@ -1,5 +1,3 @@
-//! Editor-side completion candidates and word helpers.
-
 use std::collections::BTreeSet;
 
 use crate::buffer::{Line, Point};
@@ -36,8 +34,6 @@ pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '\'' | '-')
 }
 
-/// The word-ish prefix ending at `col`, optionally including a leading LaTeX
-/// backslash.
 pub fn prefix_at(line: &[char], col: usize) -> (usize, String) {
     let col = col.min(line.len());
     let mut start = col;
@@ -50,8 +46,6 @@ pub fn prefix_at(line: &[char], col: usize) -> (usize, String) {
     (start, line[start..col].iter().collect())
 }
 
-/// Find the word containing point, or the next word if point is on
-/// punctuation/whitespace.
 pub fn word_at(line: &[char], col: usize) -> Option<(usize, usize, String)> {
     let mut start = col.min(line.len());
     if start == line.len() && start > 0 {
@@ -80,7 +74,6 @@ pub fn word_at(line: &[char], col: usize) -> Option<(usize, usize, String)> {
     Some((start, end, word))
 }
 
-/// Unique words and `\commands` in the buffer, sorted alphabetically.
 pub fn collect_words(lines: &[Line], _lang: Lang) -> Vec<String> {
     let mut words = BTreeSet::new();
     for line in lines {
@@ -128,7 +121,6 @@ fn collect_line_words(line: &[char], words: &mut BTreeSet<String>) {
     }
 }
 
-/// Candidates that start with `prefix`, excluding the prefix itself.
 pub fn candidates(prefix: &str, words: &[String], limit: usize) -> Vec<String> {
     words
         .iter()

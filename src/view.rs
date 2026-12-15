@@ -1,10 +1,7 @@
-//! Screen geometry: display widths for tabs / wide characters and scrolling.
-
 use unicode_width::UnicodeWidthChar;
 
 use crate::buffer::{Buffer, Point};
 
-/// Width of a character in a terminal cell (tabs handled separately).
 pub fn cell_width(c: char) -> usize {
     if c.is_control() {
         1
@@ -21,7 +18,6 @@ pub fn char_width(c: char, col: usize, tab_width: usize) -> usize {
     }
 }
 
-/// Display width of a whole line.
 pub fn display_width(line: &[char], tab_width: usize) -> usize {
     let mut col = 0;
     for &c in line {
@@ -30,7 +26,6 @@ pub fn display_width(line: &[char], tab_width: usize) -> usize {
     col
 }
 
-/// Display column of a character offset within a line.
 pub fn display_col(line: &[char], char_col: usize, tab_width: usize) -> usize {
     let mut col = 0;
     for &c in line.iter().take(char_col) {
@@ -39,9 +34,6 @@ pub fn display_col(line: &[char], char_col: usize, tab_width: usize) -> usize {
     col
 }
 
-/// End of one wrapped screen row.  Returns `(end_index, end_display_col)`.
-/// `start_display` is the absolute display column of `start_idx`, so tabs
-/// keep expanding to their real stops after a wrap.
 pub(crate) fn wrap_end(
     line: &[char],
     start_idx: usize,
@@ -62,18 +54,12 @@ pub(crate) fn wrap_end(
         idx += 1;
     }
     if idx == start_idx && idx < n {
-        // A single character wider than the screen: keep it so callers make
-        // progress even on absurdly narrow terminals.
         col += char_width(line[idx], col, tab_width);
         idx += 1;
     }
     (idx, col)
 }
 
-/// Locate the wrapped segment containing `char_col`.
-///
-/// Returns `(segment_index, segment_start_idx, segment_start_display,
-/// segment_end_idx)`.
 pub(crate) fn cursor_segment(
     line: &[char],
     char_col: usize,
@@ -95,7 +81,6 @@ pub(crate) fn cursor_segment(
     }
 }
 
-/// Start char index and absolute display column of a wrapped segment.
 pub(crate) fn segment_start(
     line: &[char],
     segment: usize,
@@ -118,8 +103,6 @@ pub(crate) fn segment_start(
     (start_idx, start_display)
 }
 
-/// Advance one wrapped screen row.  The caller keeps `start_idx` and
-/// `start_display` in sync so scanning a very long line stays linear.
 pub(crate) fn advance_screen_row(
     line: &[char],
     row: &mut usize,
@@ -142,7 +125,6 @@ pub(crate) fn advance_screen_row(
     }
 }
 
-/// Width reserved for the line-number gutter (including its trailing space).
 pub fn gutter_width(line_count: usize, enabled: bool) -> usize {
     if !enabled {
         return 0;
@@ -155,25 +137,16 @@ pub fn gutter_width(line_count: usize, enabled: bool) -> usize {
 pub struct View {
     pub width: usize,
     pub height: usize,
-    /// First visible buffer row.
     pub top: usize,
-    /// First visible wrapped segment within `top` (only used when wrapping).
     pub top_offset: usize,
-    /// Horizontal scroll in display cells (only used when truncating).
     pub left: usize,
-    /// Cursor position for this pane.
     pub point: Point,
     pub line_numbers: bool,
     pub tab_width: usize,
     pub highlight_trailing_ws: bool,
     pub truncate_lines: bool,
-    /// Rows reserved above the mode line for a completion menu.
     pub menu_rows: usize,
-    /// Rows used by the tab bar at the top of the screen.
     pub tab_rows: usize,
-    /// Rows owned by the frame rather than this view (the mode line and echo
-    /// area). Split panes set this to zero because their height already
-    /// excludes the frame rows.
     pub chrome_rows: usize,
 }
 
@@ -198,8 +171,6 @@ impl Default for View {
 }
 
 impl View {
-    /// A view for one pane of a split screen. The pane's height already
-    /// excludes the tab bar, mode line, echo area, and menus.
     pub fn pane() -> Self {
         Self {
             chrome_rows: 0,
@@ -207,8 +178,6 @@ impl View {
         }
     }
 
-    /// Rows available for text (the last two rows are the mode line and echo
-    /// area; completion menus reserve rows above them).
     pub fn body_height(&self) -> usize {
         self.height
             .saturating_sub(self.chrome_rows)
@@ -217,8 +186,6 @@ impl View {
             .max(1)
     }
 
-    /// Keep the viewport and point inside the buffer after switching buffers
-    /// or editing another pane.
     pub fn clamp(&mut self, buffer: &Buffer) {
         self.top = self.top.min(buffer.line_count().saturating_sub(1));
         self.point.row = self.point.row.min(buffer.line_count().saturating_sub(1));
@@ -276,10 +243,6 @@ impl View {
         if cursor_col + w > self.left + body_width {
             self.left = cursor_col + w - body_width;
         }
-        // If the beginning of the line up to the cursor fits on screen there
-        // is no reason to stay horizontally scrolled.  This also resets the
-        // scroll after moving from a long line to a short one, without having
-        // to measure the whole line.
         if cursor_col + w <= body_width {
             self.left = 0;
         }
@@ -302,9 +265,6 @@ impl View {
             self.top = line_count.saturating_sub(1);
             self.top_offset = 0;
         }
-        // A resize or an edit can leave top_offset past the last wrapped
-        // segment of the top row; start that row from the beginning instead
-        // of showing an empty continuation row.
         if self.top_offset > 0 {
             let line = &buffer.lines[self.top];
             let (start_idx, _) = segment_start(line, self.top_offset, body_width, self.tab_width);
@@ -312,9 +272,6 @@ impl View {
                 self.top_offset = 0;
             }
         }
-        // Each buffer row needs at least one screen row, so a point this far
-        // below cannot be on screen.  Jump near it before counting wrapped
-        // rows, which keeps movement through huge files cheap.
         if point.row >= self.top.saturating_add(body) {
             self.top = point.row.saturating_sub(body.saturating_sub(1));
             self.top_offset = 0;

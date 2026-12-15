@@ -1,5 +1,3 @@
-//! Syntax highlighting cache: one lexer state per line, computed lazily.
-
 use crate::buffer::Line;
 use crate::syntax::{lex, Lang, LexState, Span};
 
@@ -22,7 +20,6 @@ impl Highlighter {
         }
     }
 
-    /// Forget highlight state from `from` (inclusive) onwards.
     pub fn invalidate(&mut self, from: usize) {
         let from = from.min(self.valid.saturating_sub(1));
         self.states.truncate(from + 1);
@@ -60,7 +57,6 @@ impl Highlighter {
         }
     }
 
-    /// Lexical state at the beginning of `row`.
     pub fn state_at(&mut self, row: usize, lines: &[Line]) -> LexState {
         if row == 0 {
             return LexState::default();

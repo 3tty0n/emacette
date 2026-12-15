@@ -1,20 +1,10 @@
-//! Window layout: a binary split tree over independent viewports.
-//!
-//! A window points at a buffer and keeps its own viewport and point.
-//! Several windows may show the same buffer; they share the text but not the
-//! cursor position.
-
 use crate::view::View;
 
-/// A reasonable cap for a terminal UI; each pane still needs enough room to
-/// show anything useful.
 pub const MAX_WINDOWS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitDir {
-    /// One pane above the other (`C-x 2`).
     AboveBelow,
-    /// One pane left of the other (`C-x 3`).
     LeftRight,
 }
 
@@ -62,7 +52,6 @@ impl Layout {
         }
     }
 
-    /// Replace the parent of `target` with its sibling.
     fn remove_leaf(self, target: usize) -> Option<Layout> {
         match self {
             Layout::Leaf(id) if id == target => None,
@@ -100,7 +89,6 @@ impl Layout {
 #[derive(Clone, Debug)]
 pub struct Window {
     pub view: View,
-    /// Index into `Editor::buffers`.
     pub buffer: usize,
 }
 
@@ -189,7 +177,6 @@ impl WindowSet {
             .collect()
     }
 
-    /// Split the active window, leaving the active view selected.
     pub fn split(&mut self, dir: SplitDir) -> bool {
         if self.windows.len() >= MAX_WINDOWS {
             return false;
@@ -204,7 +191,6 @@ impl WindowSet {
         true
     }
 
-    /// Select the next window in layout order.
     pub fn other(&mut self) -> bool {
         if self.windows.len() <= 1 {
             return false;
@@ -215,7 +201,6 @@ impl WindowSet {
         true
     }
 
-    /// Close the active window. The last window is never closed.
     pub fn delete_active(&mut self) -> bool {
         if self.windows.len() <= 1 {
             return false;
@@ -231,7 +216,6 @@ impl WindowSet {
         true
     }
 
-    /// Close every window except the active one.
     pub fn delete_others(&mut self) -> bool {
         if self.windows.len() <= 1 {
             return false;
@@ -265,7 +249,6 @@ mod tests {
         assert!(windows.other());
         assert_eq!(windows.active(), 0);
 
-        // Splitting the first pane nests below it, not beside it.
         assert!(windows.split(SplitDir::LeftRight));
         assert_eq!(windows.len(), 3);
         assert_eq!(windows.layout().leaf_ids(), vec![0, 2, 1]);
