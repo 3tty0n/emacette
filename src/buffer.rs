@@ -338,7 +338,29 @@ impl Buffer {
         }
         let text = String::from_utf8(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))?;
-        Ok(Self::from_text(&text, Some(path.to_path_buf())))
+        let mut buffer = Self::from_text(&text, Some(path.to_path_buf()));
+        if let Some(undo_path) = buffer.undo_path() {
+            if let Ok(persisted) = fs::read_to_string(&undo_path) {
+                let (nodes, current, redo) = buffer.undo_from_persisted(&persisted);
+                let mut undo: Vec<UndoNode> = Vec::with_capacity(nodes.len() + 1);
+                undo.push(UndoNode {
+                    parent: None,
+                    group: UndoGroup {
+                        changes: Vec::new(),
+                        before: Point::default(),
+                        after: Point::default(),
+                        coalesce: None,
+                    },
+                });
+                for node in nodes {
+                    undo.push(node);
+                }
+                buffer.undo = undo;
+                buffer.current = current;
+                buffer.redo = redo;
+            }
+        }
+        Ok(buffer)
     }
 
     /// Build a dired-style listing of `dir`.  Row 0 is the header, the next
@@ -501,6 +523,9 @@ impl Buffer {
         self.path = Some(path.to_path_buf());
         self.modified = false;
         self.saved_text = text;
+        if let Some(undo_path) = self.undo_path() {
+            fs::write(&undo_path, Self::encode_undo_tree(&self.undo, self.current))?;
+        }
         Ok(())
     }
 
@@ -769,11 +794,33 @@ impl Buffer {
         });
         self.current = id;
         if self.undo.len() > 5000 {
-            self.undo.remove(0);
+            let deepest = (1..self.undo.len())
+                .max_by_key(|&node_id| Self::undo_depth_of(&self.undo, node_id))
+                .unwrap();
+            let parent = self.undo[deepest].parent.unwrap_or(0);
+            self.undo.remove(deepest);
+            self.redo.retain(|id| *id < deepest);
+            if self.current >= deepest {
+                self.current = if self.current > deepest {
+                    self.current - 1
+                } else {
+                    parent
+                };
+            }
         }
         if redo_held {
             self.redo.push(self.current);
         }
+    }
+
+    fn undo_depth_of(undo: &[UndoNode], node_id: usize) -> usize {
+        let mut depth = 0usize;
+        let mut current = node_id;
+        while current > 0 {
+            depth += 1;
+            current = undo[current].parent.unwrap_or(0);
+        }
+        depth
     }
 
     fn record(&mut self, row: usize, old: Vec<Line>, new_count: usize) {
@@ -853,6 +900,152 @@ impl Buffer {
 
     pub fn has_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// Path of the sidecar file that persists this buffer's undo tree.
+    fn undo_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| PathBuf::from(format!("{}.emacette-undo", path.display())))
+    }
+
+    fn encode_line(line: &[char]) -> String {
+        let mut out = String::with_capacity(line.len() * 7);
+        for c in line {
+            out.push_str(&format!("{:06x}", (*c as u32)));
+        }
+        out
+    }
+
+    fn decode_line(encoded: &str) -> Line {
+        let len = encoded.len() / 6;
+        let bytes = encoded.as_bytes();
+        let mut line: Line = Vec::with_capacity(len);
+        for index in 0..len {
+            let start = index * 6;
+            let end = start + 6;
+            let hex = std::str::from_utf8(&bytes[start..end]).unwrap();
+            let value = u32::from_str_radix(hex, 16).unwrap();
+            line.push(char::from_u32(value).unwrap());
+        }
+        line
+    }
+
+    fn encode_lines(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .map(|line| Self::encode_line(line))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn decode_lines(encoded: &str) -> Vec<Line> {
+        let mut out: Vec<Line> = Vec::new();
+        for encoded in encoded.split(';').filter(|encoded| !encoded.is_empty()) {
+            out.push(Self::decode_line(encoded));
+        }
+        out
+    }
+
+    fn encode_undo_tree(undo: &[UndoNode], current: usize) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("current {}\n", current));
+        for node in undo.iter().skip(1) {
+            let coalesce = match node.group.coalesce {
+                Some(Coalesce::Insert) => "insert",
+                Some(Coalesce::Delete) => "delete",
+                None => "none",
+            };
+            out.push_str(&format!(
+                "node {} {} {} {} {} {} {}\n",
+                node.parent
+                    .map(|parent| parent.to_string())
+                    .unwrap_or_else(|| "-1".to_string()),
+                coalesce,
+                node.group.before.row,
+                node.group.before.col,
+                node.group.after.row,
+                node.group.after.col,
+                node.group.changes.len()
+            ));
+            for change in &node.group.changes {
+                out.push_str(&format!(
+                    "change {} {} {}\n",
+                    change.row,
+                    Self::encode_lines(&change.old),
+                    Self::encode_lines(&change.new)
+                ));
+            }
+        }
+        out
+    }
+
+    fn undo_from_persisted(&self, text: &str) -> (Vec<UndoNode>, usize, Vec<usize>) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut current = 0usize;
+        let mut redo: Vec<usize> = Vec::new();
+        let mut nodes: Vec<UndoNode> = Vec::new();
+        let mut index = 0usize;
+        if let Some(line) = lines.first() {
+            if let Some(id) = line.strip_prefix("current ") {
+                current = id.parse().unwrap_or(0);
+            }
+        }
+        while index < lines.len() {
+            let line = lines[index];
+            if let Some(rest) = line.strip_prefix("redo ") {
+                if let Ok(id) = rest.parse::<usize>() {
+                    redo.push(id);
+                }
+                index += 1;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("node ") {
+                let fields: Vec<&str> = rest.split(' ').collect();
+                let parent = fields[0].parse::<usize>().unwrap_or(0);
+                let coalesce = match fields[1] {
+                    "insert" => Some(Coalesce::Insert),
+                    "delete" => Some(Coalesce::Delete),
+                    _ => None,
+                };
+                let before = Point::new(
+                    fields[2].parse().unwrap_or(0),
+                    fields[3].parse().unwrap_or(0),
+                );
+                let after = Point::new(
+                    fields[4].parse().unwrap_or(0),
+                    fields[5].parse().unwrap_or(0),
+                );
+                let nchanges = fields[6].parse().unwrap_or(0);
+                let mut group = UndoGroup {
+                    changes: Vec::new(),
+                    before,
+                    after,
+                    coalesce,
+                };
+                index += 1;
+                for _ in 0..nchanges {
+                    let change_line = lines[index];
+                    let fields: Vec<&str> = change_line
+                        .strip_prefix("change ")
+                        .unwrap()
+                        .split(' ')
+                        .collect();
+                    let row = fields[0].parse().unwrap_or(0);
+                    let old = Self::decode_lines(fields[1]);
+                    let new = Self::decode_lines(fields[2]);
+                    group.changes.push(Change { row, old, new });
+                    index += 1;
+                }
+                nodes.push(UndoNode {
+                    parent: Some(parent),
+                    group,
+                });
+                continue;
+            }
+            index += 1;
+        }
+        (nodes, current, redo)
     }
 
     // ------------------------------------------------------------ editing
@@ -2571,7 +2764,10 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        assert_eq!(dir_names(&dir), vec!["file.txt".to_string()]);
+        assert_eq!(
+            dir_names(&dir),
+            vec!["file.txt".to_string(), "file.txt.emacette-undo".to_string()]
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -2599,7 +2795,11 @@ mod tests {
         );
         assert_eq!(
             dir_names(&dir),
-            vec!["link.txt".to_string(), "real.txt".to_string()]
+            vec![
+                "link.txt".to_string(),
+                "link.txt.emacette-undo".to_string(),
+                "real.txt".to_string(),
+            ]
         );
         fs::remove_dir_all(&dir).ok();
     }
@@ -3152,6 +3352,21 @@ mod tests {
         assert_eq!(buf.undo_depth(), 1);
         assert!(buf.redo());
         assert_eq!(buf.undo_depth(), 1);
+    }
+
+    #[test]
+    fn undo_tree_persists_across_save_and_open() {
+        let dir = save_test_dir("undo-persist");
+        let path = dir.join("note.txt");
+        let mut buf = Buffer::from_text("hello", Some(path.clone()));
+        type_text(&mut buf, "world");
+        buf.save().unwrap();
+        let mut reloaded = Buffer::open(&path).unwrap();
+        assert_eq!(reloaded.text(), "worldhello");
+        assert!(reloaded.undo());
+        assert_eq!(reloaded.text(), "hello");
+        assert!(reloaded.redo());
+        assert_eq!(reloaded.text(), "worldhello");
     }
 
     #[test]
