@@ -146,6 +146,13 @@ into one undo step and optionally coalesces consecutive inserts or deletes.
 
 - **Edits** go through helpers that call `record(row, old_lines, new_count)`
   before changing `lines`. `record` captures the minimal changed line range.
+- **Undo tree.** Undo steps live in a tree of `UndoNode`s: each node stores the
+  `UndoGroup` that leads from its parent state into that state, plus the parent
+  state itself. `Buffer::current` is the state node undo/redo walk, and `redo`
+  holds the node ids that were undone and not yet redone. Undo moves to the
+  parent state and applies the step in reverse; redo moves back to a node and
+  applies it forward. A new edit after an undo creates a new branch, so redo
+  redoes within the branch that was just edited.
 - **Undo groups** are built by `begin_command` / `end_command`. A group stores
   the before/after points and the changed line ranges. Undo/redo swaps the
   stored text and restores the point.

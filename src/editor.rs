@@ -6648,6 +6648,20 @@ mod tests {
     }
 
     #[test]
+    fn undo_tree_redoes_the_branch_created_after_undo_then_edits() {
+        let mut ed = editor("");
+        ed.handle_key(Key::ch('a'));
+        ed.handle_key(Key::ch('b'));
+        ed.handle_key(Key::ctrl('/'));
+        assert_eq!(ed.buffer_text(), "");
+        ed.handle_key(Key::ch('c'));
+        ed.handle_key(Key::ch('d'));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('r'));
+        assert_eq!(ed.buffer_text(), "cd");
+    }
+
+    #[test]
     fn movement_keys() {
         let mut ed = editor("abc\ndef");
         ed.handle_key(Key::alt('f'));

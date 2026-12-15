@@ -190,6 +190,14 @@ struct UndoGroup {
     coalesce: Option<Coalesce>,
 }
 
+/// One node of the undo tree.  `parent` is the state node undo moves to;
+/// `group` is the change that leads from the parent state into this state.
+#[derive(Clone, Debug)]
+struct UndoNode {
+    parent: Option<usize>,
+    group: UndoGroup,
+}
+
 /// Maximum number of entries kept in the mark ring (Emacs's `mark-ring-max`).
 pub const MARK_RING_MAX: usize = 16;
 
@@ -227,8 +235,9 @@ pub struct Buffer {
 
     goal_col: Option<usize>,
     changes: Vec<Change>,
-    undo: Vec<UndoGroup>,
-    redo: Vec<UndoGroup>,
+    undo: Vec<UndoNode>,
+    redo: Vec<usize>,
+    current: usize,
     group_start: Point,
     last_yank: Option<(Point, Point)>,
     saved_text: String,
@@ -300,8 +309,17 @@ impl Buffer {
             dirty_from: 0,
             goal_col: None,
             changes: Vec::new(),
-            undo: Vec::new(),
+            undo: vec![UndoNode {
+                parent: None,
+                group: UndoGroup {
+                    changes: Vec::new(),
+                    before: Point::default(),
+                    after: Point::default(),
+                    coalesce: None,
+                },
+            }],
             redo: Vec::new(),
+            current: 0,
             group_start: Point::default(),
             last_yank: None,
             saved_text: String::new(),
@@ -720,33 +738,41 @@ impl Buffer {
         // Any command that is not itself a coalescable edit seals the
         // previous undo group, so typing across a cursor movement does not
         // merge into one undo step.
-        if coalesce.is_none() {
-            if let Some(last) = self.undo.last_mut() {
-                last.coalesce = None;
-            }
+        if coalesce.is_none() && self.current > 0 {
+            self.undo[self.current].group.coalesce = None;
         }
         if self.changes.is_empty() {
             return;
         }
         let changes = std::mem::take(&mut self.changes);
+        let redo_held = !self.redo.is_empty();
         self.redo.clear();
         if let Some(c) = coalesce {
-            if let Some(last) = self.undo.last_mut() {
-                if last.coalesce == Some(c) {
-                    last.changes.extend(changes);
-                    last.after = self.point;
-                    return;
+            if self.current > 0 && self.undo[self.current].group.coalesce == Some(c) {
+                self.undo[self.current].group.changes.extend(changes);
+                self.undo[self.current].group.after = self.point;
+                if redo_held {
+                    self.redo.push(self.current);
                 }
+                return;
             }
         }
-        self.undo.push(UndoGroup {
-            changes,
-            before: self.group_start,
-            after: self.point,
-            coalesce,
+        let id = self.undo.len();
+        self.undo.push(UndoNode {
+            parent: Some(self.current),
+            group: UndoGroup {
+                changes,
+                before: self.group_start,
+                after: self.point,
+                coalesce,
+            },
         });
+        self.current = id;
         if self.undo.len() > 5000 {
             self.undo.remove(0);
+        }
+        if redo_held {
+            self.redo.push(self.current);
         }
     }
 
@@ -794,25 +820,35 @@ impl Buffer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(group) = self.undo.pop() else {
+        if self.current == 0 {
             return false;
-        };
+        }
+        let group = self.undo[self.current].group.clone();
+        let parent = self.undo[self.current].parent.unwrap_or(0);
+        self.redo.push(self.current);
         self.apply_undo(&group);
-        self.redo.push(group);
+        self.current = parent;
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(group) = self.redo.pop() else {
+        let Some(id) = self.redo.pop() else {
             return false;
         };
+        let group = self.undo[id].group.clone();
         self.apply_redo(&group);
-        self.undo.push(group);
+        self.current = id;
         true
     }
 
     pub fn undo_depth(&self) -> usize {
-        self.undo.len()
+        let mut depth = 0;
+        let mut current = self.current;
+        while current > 0 {
+            depth += 1;
+            current = self.undo[current].parent.unwrap_or(0);
+        }
+        depth
     }
 
     pub fn has_redo(&self) -> bool {
@@ -3087,6 +3123,35 @@ mod tests {
         assert_eq!(buf.text(), "ac");
         buf.redo();
         assert_eq!(buf.text(), "aX\nYc");
+    }
+
+    #[test]
+    fn undo_tree_redoes_the_branch_created_after_undo() {
+        let mut buf = buffer("");
+        type_text(&mut buf, "ab");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+        type_text(&mut buf, "cd");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "cd");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "cd");
+    }
+
+    #[test]
+    fn undo_tree_depth_counts_steps_to_the_root() {
+        let mut buf = buffer("");
+        assert_eq!(buf.undo_depth(), 0);
+        type_text(&mut buf, "ab");
+        assert_eq!(buf.undo_depth(), 1);
+        assert!(buf.undo());
+        assert_eq!(buf.undo_depth(), 0);
+        type_text(&mut buf, "cd");
+        assert_eq!(buf.undo_depth(), 1);
+        assert!(buf.redo());
+        assert_eq!(buf.undo_depth(), 1);
     }
 
     #[test]

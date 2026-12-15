@@ -27,7 +27,8 @@ minibuffer completion, and [Spelling](spelling.md) for spell checking.
 ## Editing
 
 - `undo` — undo the last change.
-- `redo` — redo the last undone change.
+- `redo` — redo the last undone change; undo works over the buffer's undo tree,
+  so redo redoes within the current branch.
 - `goto-line` — move to a line number.
 - `delete-trailing-whitespace` — remove trailing spaces and tabs.
 - `search-forward` — incremental search forward.

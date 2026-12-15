@@ -73,7 +73,8 @@ A few keys to get going:
 - A real minibuffer with history and completion for `M-x`, file names, and
   `write-file`.
 - Mark and region support, a shared kill ring that combines consecutive
-  kills, and undo/redo grouped per command.
+  kills, and undo/redo over a per-buffer undo tree, grouped into steps per
+  command.
 - `M-%` query-replace with per-match answers (`y`/`n`/`!`/`.`/`^`), and
   `M-x replace-string` for unconditional replacement; `C-x z` repeats the
   last command.

@@ -101,7 +101,8 @@ scroll position. `C-x C-f` opens a file in the current pane. See
 - `M-q` — fill (re-wrap) the paragraph around point at the fill column.
 - `M-u` / `M-l` / `M-c` — upcase / downcase / capitalise the word or region.
 - `C-o` — open a line below point.
-- `C-/`, `C-_`, or `C-x u` — undo; `C-x C-r` (or `M-x redo`) redoes.
+- `C-/`, `C-_`, or `C-x u` — undo; `C-x C-r` (or `M-x redo`) redoes. Undo walks a
+  per-buffer undo tree, so redo redoes within the current branch.
 - `C-x z` — repeat the last command; type `z` again to repeat it more times.
 - `M-%` — query replace (see below).
 - `M-z` — zap to char: kill through the next occurrence of a character.
