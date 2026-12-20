@@ -351,7 +351,9 @@ def test_code_completion_is_automatic():
         handle.write("alpha alphabet\n")
     code, out, _ = run(
         [BIN, path],
-        [b"\x01", b"al", b"\x07", b"\x18\x03", b"n"],
+        # C-x C-c asks to save; declining leads to the final
+        # "quit anyway?" confirmation, which is answered with `y`.
+        [b"\x01", b"al", b"\x07", b"\x18\x03", b"n", b"y"],
         cols=COLS,
         rows=ROWS,
         expect=b"emacette",

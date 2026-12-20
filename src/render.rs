@@ -773,21 +773,55 @@ type MatchRanges = (Option<(usize, usize)>, Vec<(usize, usize)>);
 
 fn match_ranges(editor: &Editor, row: usize, chars: &[char]) -> MatchRanges {
     if let Some(qr) = editor.query_replace.as_ref() {
-        let len = qr.pattern.len();
+        if qr.regex {
+            let Some(re) = crate::search::compile(&qr.pattern.chars().collect::<Vec<_>>(), true)
+            else {
+                return (None, Vec::new());
+            };
+            let current = match (qr.current, qr.current_end) {
+                (Some(start), Some(end)) if start.row == row && end.row == row => {
+                    Some((start.col, end.col))
+                }
+                _ => None,
+            };
+            let others = crate::search::all_in_line_regex(chars, &re)
+                .into_iter()
+                .filter(|range| current != Some(*range))
+                .collect();
+            return (current, others);
+        }
+        let len = qr.pattern.chars().count();
         let current = qr
             .current
             .filter(|p| p.row == row)
             .map(|p| (p.col, p.col + len));
-        let others = crate::search::all_in_line(chars, &qr.pattern, true)
-            .into_iter()
-            .filter(|col| current.map_or(true, |(from, _)| *col != from))
-            .map(|col| (col, col + len))
-            .collect();
+        let others =
+            crate::search::all_in_line(chars, &qr.pattern.chars().collect::<Vec<_>>(), true)
+                .into_iter()
+                .filter(|col| current.map_or(true, |(from, _)| *col != from))
+                .map(|col| (col, col + len))
+                .collect();
         return (current, others);
     }
     if let Some(search) = editor.search.as_ref() {
         if search.query.is_empty() {
             return (None, Vec::new());
+        }
+        if search.regex {
+            let Some(re) = crate::search::compile(&search.query, search.fold()) else {
+                return (None, Vec::new());
+            };
+            let current = match (search.current, search.match_end) {
+                (Some(start), Some(end)) if start.row == row && end.row == row => {
+                    Some((start.col, end.col))
+                }
+                _ => None,
+            };
+            let others = crate::search::all_in_line_regex(chars, &re)
+                .into_iter()
+                .filter(|range| current != Some(*range))
+                .collect();
+            return (current, others);
         }
         let fold = search.fold();
         let len = search.query.len();
@@ -1336,6 +1370,8 @@ fn build_echo(editor: &Editor) -> (String, Option<(u16, u16)>) {
         let query: String = search.query.iter().collect();
         let status = if search.query.is_empty() {
             "  (C-s forward, C-r backward, RET accept, C-g abort)".to_string()
+        } else if search.invalid {
+            "  [invalid regexp]".to_string()
         } else if search.current.is_none() {
             "  [no match]".to_string()
         } else if search.wrapped {
@@ -1343,7 +1379,12 @@ fn build_echo(editor: &Editor) -> (String, Option<(u16, u16)>) {
         } else {
             String::new()
         };
-        (format!("I-search: {query}{status}"), theme.prompt)
+        let label = if search.regex {
+            "I-search-regexp"
+        } else {
+            "I-search"
+        };
+        (format!("{label}: {query}{status}"), theme.prompt)
     } else if let Some(question) = editor.prompt_for_quit() {
         (question.to_string(), theme.prompt)
     } else if !editor.message.is_empty() {

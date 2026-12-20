@@ -66,6 +66,8 @@ pub enum Cmd {
     Help,
     SearchForward,
     SearchBackward,
+    SearchForwardRegexp,
+    SearchBackwardRegexp,
     Beginning,
     End,
     SplitWindowBelow,
@@ -77,7 +79,9 @@ pub enum Cmd {
     KillBuffer,
     ListBuffers,
     QueryReplace,
+    QueryReplaceRegexp,
     ReplaceString,
+    ReplaceRegexp,
     TransposeLines,
     JoinLine,
     FillParagraph,
@@ -92,6 +96,9 @@ pub enum Cmd {
     ForwardSentence,
     BackwardSentence,
     Repeat,
+    StartMacro,
+    EndMacro,
+    CallLastMacro,
 }
 
 pub const COMMANDS: &[(&str, Cmd)] = &[
@@ -153,6 +160,10 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("describe-bindings", Cmd::Help),
     ("search-forward", Cmd::SearchForward),
     ("search-backward", Cmd::SearchBackward),
+    ("isearch-forward-regexp", Cmd::SearchForwardRegexp),
+    ("isearch-backward-regexp", Cmd::SearchBackwardRegexp),
+    ("re-search-forward", Cmd::SearchForwardRegexp),
+    ("re-search-backward", Cmd::SearchBackwardRegexp),
     ("split-window-below", Cmd::SplitWindowBelow),
     ("split-window-right", Cmd::SplitWindowRight),
     ("other-window", Cmd::OtherWindow),
@@ -165,7 +176,9 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("beginning-of-buffer", Cmd::Beginning),
     ("end-of-buffer", Cmd::End),
     ("query-replace", Cmd::QueryReplace),
+    ("query-replace-regexp", Cmd::QueryReplaceRegexp),
     ("replace-string", Cmd::ReplaceString),
+    ("replace-regexp", Cmd::ReplaceRegexp),
     ("transpose-lines", Cmd::TransposeLines),
     ("join-line", Cmd::JoinLine),
     ("delete-indentation", Cmd::JoinLine),
@@ -181,6 +194,12 @@ pub const COMMANDS: &[(&str, Cmd)] = &[
     ("forward-sentence", Cmd::ForwardSentence),
     ("backward-sentence", Cmd::BackwardSentence),
     ("repeat", Cmd::Repeat),
+    ("start-kbd-macro", Cmd::StartMacro),
+    ("kmacro-start-macro", Cmd::StartMacro),
+    ("end-kbd-macro", Cmd::EndMacro),
+    ("kmacro-end-macro", Cmd::EndMacro),
+    ("call-last-kbd-macro", Cmd::CallLastMacro),
+    ("kmacro-call-macro", Cmd::CallLastMacro),
 ];
 
 impl Cmd {
@@ -203,7 +222,9 @@ impl Cmd {
                 | Cmd::SpellWord
                 | Cmd::SpellCheckBuffer
                 | Cmd::QueryReplace
+                | Cmd::QueryReplaceRegexp
                 | Cmd::ReplaceString
+                | Cmd::ReplaceRegexp
                 | Cmd::TransposeLines
                 | Cmd::JoinLine
                 | Cmd::FillParagraph
@@ -228,8 +249,6 @@ enum Prefix {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmKind {
     QuitSave,
-    QuitSaveUnnamed,
-    QuitSaveHidden,
     QuitUnsavedBuffers,
     AbortCommit,
     EmptyCommit,
@@ -252,9 +271,12 @@ pub struct Overlay {
 
 #[derive(Clone, Debug)]
 pub struct QueryReplaceState {
-    pub pattern: Vec<char>,
+    pub pattern: String,
+    pub regex: bool,
     pub replacement: String,
     pub current: Option<Point>,
+
+    pub current_end: Option<Point>,
     pub history: Vec<Point>,
     pub count: usize,
 }
@@ -327,6 +349,9 @@ pub struct Editor {
     arg_meta: bool,
     key_seq: Vec<Key>,
     last_seq: Option<Vec<Key>>,
+    macro_recording: bool,
+    macro_keys: Vec<Key>,
+    macro_last: Option<Vec<Key>>,
     replaying: bool,
     repeat_pending: bool,
     no_record: bool,
@@ -335,7 +360,7 @@ pub struct Editor {
     pub exit_code: i32,
     pub history: Vec<String>,
     quit_save_queue: Vec<usize>,
-    quit_after_hidden_saves: bool,
+    quit_save_all: bool,
     pub needs_redraw: bool,
 }
 
@@ -455,6 +480,9 @@ impl Editor {
             arg_dash: false,
             key_seq: Vec::new(),
             last_seq: None,
+            macro_recording: false,
+            macro_keys: Vec::new(),
+            macro_last: None,
             replaying: false,
             repeat_pending: false,
             no_record: false,
@@ -462,7 +490,7 @@ impl Editor {
             exit_code: 0,
             history: Vec::new(),
             quit_save_queue: Vec::new(),
-            quit_after_hidden_saves: false,
+            quit_save_all: false,
             needs_redraw: false,
         };
         if spell_missing {
@@ -1118,9 +1146,92 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: Key) {
+        if matches!(key.code, KeyCode::F(3)) {
+            if self.macro_recording {
+                self.stop_macro_recording();
+            } else if !self.replaying {
+                self.start_macro_recording();
+            }
+            return;
+        }
+        let was_recording = self.macro_recording && !self.replaying;
+        if was_recording && key.ctrl && matches!(key.code, KeyCode::Char('g')) {
+            self.macro_recording = false;
+            self.macro_keys.clear();
+            self.kill_ring.begin_command();
+            self.handle_key_inner(key);
+            self.kill_ring.end_command();
+            self.message = "Macro recording aborted".into();
+            return;
+        }
+        if was_recording {
+            self.macro_keys.push(key);
+        }
         self.kill_ring.begin_command();
         self.handle_key_inner(key);
         self.kill_ring.end_command();
+        if was_recording {
+            if matches!(key.code, KeyCode::Char(')'))
+                && !key.ctrl
+                && !key.alt
+                && self.macro_keys.get(self.macro_keys.len().saturating_sub(2))
+                    == Some(&Key::ctrl('x'))
+            {
+                self.macro_keys.truncate(self.macro_keys.len() - 2);
+                self.stop_macro_recording();
+            }
+        } else if self.macro_recording {
+            self.macro_keys
+                .truncate(self.macro_keys.len().saturating_sub(2));
+        }
+    }
+
+    fn start_macro_recording(&mut self) {
+        if self.replaying || self.macro_recording {
+            if self.macro_recording {
+                self.message = "Already recording a macro".into();
+            }
+            return;
+        }
+        self.macro_recording = true;
+        self.macro_keys.clear();
+        self.message = "Recording macro...".into();
+    }
+
+    fn stop_macro_recording(&mut self) {
+        self.macro_recording = false;
+        if self.macro_keys.is_empty() {
+            self.message = "Macro recording stopped (empty)".into();
+            return;
+        }
+        let count = self.macro_keys.len();
+        self.macro_last = Some(std::mem::take(&mut self.macro_keys));
+        self.message = format!("Macro recorded ({count} keys)");
+    }
+
+    fn execute_last_macro(&mut self) {
+        if self.macro_recording {
+            self.message = "Cannot execute a macro while recording".into();
+            return;
+        }
+        let Some(macro_keys) = self.macro_last.clone() else {
+            self.message = "No macro recorded".into();
+            return;
+        };
+        let count = self.arg_count();
+        self.replaying = true;
+        for _ in 0..count {
+            for key in &macro_keys {
+                self.handle_key(*key);
+                if self.should_quit {
+                    break;
+                }
+            }
+            if self.should_quit {
+                break;
+            }
+        }
+        self.replaying = false;
     }
 
     fn handle_key_inner(&mut self, key: Key) {
@@ -1167,7 +1278,12 @@ impl Editor {
         };
         self.buffer.begin_command();
         let before = self.buffer.point;
+        let had_completion = self.editor_completion.is_some();
+        let had_prefix = self.prefix.is_some();
+        let repeating =
+            self.repeat_pending && !key.ctrl && !key.alt && matches!(key.code, KeyCode::Char('z'));
         self.handle_normal(key);
+        self.maybe_deactivate_mark(key, had_completion, had_prefix, repeating);
         self.finish_arg(key);
         if (self.settings.editor_completion || self.editor_completion.is_some())
             && (self_insert || backspace)
@@ -1177,6 +1293,73 @@ impl Editor {
         self.buffer.end_command(coalesce);
         if self.buffer.point.row != before.row {
             self.undo_tree_preview();
+        }
+    }
+
+    fn maybe_deactivate_mark(
+        &mut self,
+        key: Key,
+        had_completion: bool,
+        had_prefix: bool,
+        repeating: bool,
+    ) {
+        if repeating || self.prefix.is_some() || self.meta_prefix {
+            return;
+        }
+        if self.buffer.dired_dir.is_some()
+            || self.buffer.is_buffer_list()
+            || self.buffer.is_undo_tree()
+        {
+            return;
+        }
+        if !self.buffer.mark_active() {
+            return;
+        }
+        if key.ctrl && !key.alt && matches!(key.code, KeyCode::Char('g')) {
+            self.buffer.deactivate_mark();
+            return;
+        }
+        let keep = if had_completion {
+            matches!(key.code, KeyCode::Up | KeyCode::Down)
+                || (key.ctrl && matches!(key.code, KeyCode::Char('n' | 'p')))
+        } else if had_prefix {
+            !(key.ctrl && matches!(key.code, KeyCode::Char('t' | 'o'))) && key.code != KeyCode::Tab
+        } else {
+            Self::key_keeps_mark(key)
+        };
+        if !keep {
+            self.buffer.deactivate_mark();
+        }
+    }
+
+    fn key_keeps_mark(key: Key) -> bool {
+        match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown => !key.alt,
+            KeyCode::Char(c) => {
+                if key.ctrl && key.alt {
+                    matches!(c.to_ascii_lowercase(), 'f' | 'b' | 'n' | 'p')
+                } else if key.ctrl {
+                    matches!(
+                        c.to_ascii_lowercase(),
+                        'a' | 'e' | 'b' | 'f' | 'n' | 'p' | 'v' | 'l' | ' ' | '@'
+                    )
+                } else if key.alt {
+                    matches!(
+                        c,
+                        'f' | 'b' | '<' | '>' | '{' | '}' | 'a' | 'e' | 'v' | '[' | ']' | 'w'
+                    )
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
@@ -1315,11 +1498,13 @@ impl Editor {
             KeyCode::Esc => {
                 self.editor_completion = None;
                 self.lsp_completion = None;
+                self.clear_arg();
                 self.message = "Quit".into();
             }
             KeyCode::Char('g') if key.ctrl => {
                 self.editor_completion = None;
                 self.lsp_completion = None;
+                self.clear_arg();
                 self.message = "Quit".into();
             }
             KeyCode::Up => self.move_editor_completion(false),
@@ -1896,6 +2081,7 @@ impl Editor {
             let cancel =
                 key.code == KeyCode::Esc || (key.ctrl && matches!(key.code, KeyCode::Char('g')));
             if cancel {
+                self.clear_arg();
                 self.message = "Quit".into();
                 return;
             }
@@ -2011,6 +2197,7 @@ impl Editor {
             KeyCode::PageUp => self.page(-1),
             KeyCode::PageDown => self.page(1),
             KeyCode::F(1) => self.open_help(),
+            KeyCode::F(4) => self.execute_last_macro(),
             KeyCode::Insert => {}
             _ => {
                 self.message = format!("{} is unbound", key.display());
@@ -2121,8 +2308,8 @@ impl Editor {
                 self.buffer.deactivate_mark();
                 self.message = "Quit".into();
             }
-            's' => self.start_search(1),
-            'r' => self.start_search(-1),
+            's' => self.start_search(1, false),
+            'r' => self.start_search(-1, false),
             'l' => {
                 self.view.recenter(&self.buffer);
                 self.needs_redraw = true;
@@ -2241,6 +2428,9 @@ impl Editor {
             'o' => self.split_line_cmd(),
             '\\' => self.indent_region_cmd(),
             ' ' | '@' => self.mark_word_cmd(),
+            's' => self.start_search(1, true),
+            'r' => self.start_search(-1, true),
+            '%' => self.prompt_query_replace_regexp(),
             _ => {
                 self.message = format!("C-M-{} is unbound", c);
             }
@@ -2249,6 +2439,7 @@ impl Editor {
 
     fn handle_prefix(&mut self, prefix: Prefix, key: Key) {
         if key.ctrl && matches!(key.code, KeyCode::Char('g')) {
+            self.clear_arg();
             self.message = "Quit".into();
             return;
         }
@@ -2283,6 +2474,17 @@ impl Editor {
                 KeyCode::Char('z') if !key.ctrl && !key.alt => {
                     self.no_record = true;
                     self.repeat_command();
+                }
+                KeyCode::Char('(') if !key.ctrl && !key.alt => {
+                    self.start_macro_recording();
+                }
+                KeyCode::Char(')') if !key.ctrl && !key.alt => {
+                    if !self.macro_recording {
+                        self.message = "No macro recording".into();
+                    }
+                }
+                KeyCode::Char('e') if !key.ctrl && !key.alt => {
+                    self.execute_last_macro();
                 }
                 KeyCode::Char('f') if !key.ctrl && !key.alt => self.prompt_set_fill_column(),
                 KeyCode::Char('[') if !key.ctrl && !key.alt => self.backward_page_cmd(),
@@ -3605,7 +3807,7 @@ impl Editor {
             || self.buffer.is_buffer_list()
             || self.buffer.is_undo_tree()
         {
-            self.request_hidden_saves(true);
+            self.begin_quit_saves();
             return;
         }
         if self.buffer.path.is_none() {
@@ -3625,7 +3827,7 @@ impl Editor {
                         target: None,
                     });
                 } else {
-                    self.request_hidden_saves(true);
+                    self.begin_quit_saves();
                 }
             }
             Err(e) => self.message = format!("Save failed: {e}"),
@@ -3644,77 +3846,126 @@ impl Editor {
         }
     }
 
-    fn request_hidden_saves(&mut self, quit_after: bool) {
-        self.quit_after_hidden_saves = quit_after;
-        self.quit_save_queue = self
-            .buffers
-            .iter()
-            .enumerate()
-            .filter(|(index, slot)| {
-                *index != self.active_buffer
+    fn begin_quit_saves(&mut self) {
+        let mut queue = Vec::new();
+        if self.buffer.has_unsaved_changes() {
+            queue.push(self.active_buffer);
+        }
+        queue.extend(
+            self.buffers
+                .iter()
+                .enumerate()
+                .filter(|(index, slot)| {
+                    *index != self.active_buffer
+                        && slot
+                            .buffer
+                            .as_ref()
+                            .is_some_and(Buffer::has_unsaved_changes)
+                })
+                .map(|(index, _)| index),
+        );
+        self.quit_save_queue = queue;
+        self.quit_save_all = false;
+        self.prompt_next_quit_save();
+    }
+
+    fn quit_buffer_state(&self, index: usize) -> Option<(bool, bool, String)> {
+        if index == self.active_buffer {
+            Some((
+                self.buffer.has_unsaved_changes(),
+                self.buffer.path.is_some(),
+                self.buffer.display_name(),
+            ))
+        } else {
+            self.buffers.get(index)?.buffer.as_ref().map(|buffer| {
+                (
+                    buffer.has_unsaved_changes(),
+                    buffer.path.is_some(),
+                    buffer.display_name(),
+                )
+            })
+        }
+    }
+
+    fn prompt_next_quit_save(&mut self) {
+        if self.quit_save_all {
+            while let Some(index) = self.quit_save_queue.first().copied() {
+                let Some((unsaved, has_path, _)) = self.quit_buffer_state(index) else {
+                    self.quit_save_queue.remove(0);
+                    continue;
+                };
+                if !unsaved {
+                    self.quit_save_queue.remove(0);
+                    continue;
+                }
+                if has_path {
+                    self.save_queued_buffer(index);
+                    continue;
+                }
+
+                self.quit_save_queue.remove(0);
+                if index != self.active_buffer {
+                    self.show_buffer_in_active_window(index);
+                }
+                self.prompt_write_file(true);
+                return;
+            }
+            self.quit_save_all = false;
+            self.finish_quit(0);
+            return;
+        }
+        while let Some(index) = self.quit_save_queue.first().copied() {
+            let Some((unsaved, has_path, name)) = self.quit_buffer_state(index) else {
+                self.quit_save_queue.remove(0);
+                continue;
+            };
+            if !unsaved {
+                self.quit_save_queue.remove(0);
+                continue;
+            }
+            let question = if has_path {
+                format!("Save changes to {name}? (y/n/!)")
+            } else {
+                "Save this buffer to a file? (y/n/!)".into()
+            };
+            self.confirm = Some(Confirm {
+                kind: ConfirmKind::QuitSave,
+                question,
+                target: Some(index),
+            });
+            return;
+        }
+        let remaining = self.buffer.has_unsaved_changes()
+            || self.buffers.iter().enumerate().any(|(index, slot)| {
+                index != self.active_buffer
                     && slot
                         .buffer
                         .as_ref()
                         .is_some_and(Buffer::has_unsaved_changes)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        self.prompt_next_hidden_save();
-    }
-
-    fn prompt_next_hidden_save(&mut self) {
-        while let Some(index) = self.quit_save_queue.first().copied() {
-            let Some(buffer) = self
-                .buffers
-                .get(index)
-                .and_then(|slot| slot.buffer.as_ref())
-            else {
-                self.quit_save_queue.remove(0);
-                continue;
-            };
-            if !buffer.has_unsaved_changes() || buffer.path.is_none() {
-                self.quit_save_queue.remove(0);
-                continue;
-            }
-            let name = buffer.display_name();
-            self.confirm = Some(Confirm {
-                kind: ConfirmKind::QuitSaveHidden,
-                question: format!("Save changes to {name}? (y/n)"),
-                target: None,
             });
-            return;
-        }
-        let skipped = self.buffers.iter().enumerate().any(|(index, slot)| {
-            index != self.active_buffer
-                && slot
-                    .buffer
-                    .as_ref()
-                    .is_some_and(|buffer| buffer.path.is_some() && buffer.has_unsaved_changes())
-        });
-        if skipped {
+        if remaining {
             self.confirm = Some(Confirm {
                 kind: ConfirmKind::QuitUnsavedBuffers,
                 question: "Modified buffers remain. Quit anyway? (y/n)".into(),
                 target: None,
             });
-        } else if self.quit_after_hidden_saves {
-            self.finish_quit(0);
         } else {
-            self.quit_active_buffer();
+            self.finish_quit(0);
         }
     }
 
-    fn save_queued_hidden(&mut self, index: usize) {
-        let result = self
-            .buffers
-            .get_mut(index)
-            .and_then(|slot| slot.buffer.as_mut())
-            .map(Buffer::save);
+    fn save_queued_buffer(&mut self, index: usize) {
+        let result: Option<io::Result<PathBuf>> = if index == self.active_buffer {
+            Some(self.buffer.save())
+        } else {
+            self.buffers
+                .get_mut(index)
+                .and_then(|slot| slot.buffer.as_mut())
+                .map(Buffer::save)
+        };
         match result {
             Some(Ok(path)) => self.message = format!("Wrote {}", path.display()),
-            Some(Err(e)) => {
-                self.message = format!("Save failed: {e}");
-            }
+            Some(Err(e)) => self.message = format!("Save failed: {e}"),
             None => {}
         }
         self.quit_save_queue.retain(|queued| *queued != index);
@@ -3725,38 +3976,7 @@ impl Editor {
             self.finish_quit(0);
             return;
         }
-        let hidden = self.buffers.iter().enumerate().any(|(index, slot)| {
-            index != self.active_buffer
-                && slot
-                    .buffer
-                    .as_ref()
-                    .is_some_and(Buffer::has_unsaved_changes)
-        });
-        if hidden {
-            self.request_hidden_saves(false);
-            return;
-        }
-        self.quit_active_buffer();
-    }
-
-    fn quit_active_buffer(&mut self) {
-        if !self.buffer.has_unsaved_changes() {
-            self.finish_quit(0);
-            return;
-        }
-        if self.buffer.path.is_none() {
-            self.confirm = Some(Confirm {
-                kind: ConfirmKind::QuitSaveUnnamed,
-                question: "Save this buffer to a file? (y/n)".into(),
-                target: None,
-            });
-        } else {
-            self.confirm = Some(Confirm {
-                kind: ConfirmKind::QuitSave,
-                question: format!("Save changes to {}? (y/n)", self.buffer.display_name()),
-                target: None,
-            });
-        }
+        self.begin_quit_saves();
     }
 
     fn handle_confirm(&mut self, key: Key) {
@@ -3767,26 +3987,45 @@ impl Editor {
         let no = matches!(key.code, KeyCode::Char('n' | 'N'));
         let cancel = matches!(key.code, KeyCode::Esc)
             || (key.ctrl && matches!(key.code, KeyCode::Char('g')));
-        if !yes && !no && !cancel {
+
+        let bang =
+            matches!(confirm.kind, ConfirmKind::QuitSave) && matches!(key.code, KeyCode::Char('!'));
+        if !yes && !no && !cancel && !bang {
             self.confirm = Some(confirm);
             return;
         }
         match confirm.kind {
             ConfirmKind::QuitSave => {
-                if yes {
-                    self.save_buffer();
-                    if !self.buffer.modified {
-                        self.finish_quit(0);
+                if cancel {
+                    self.quit_save_queue.clear();
+                    self.quit_save_all = false;
+                    self.message = "Quit canceled".into();
+                    return;
+                }
+                let Some(index) = confirm.target else {
+                    return;
+                };
+                if key.code == KeyCode::Char('!') {
+                    self.quit_save_all = true;
+                    self.prompt_next_quit_save();
+                } else if yes {
+                    self.quit_save_queue.retain(|queued| *queued != index);
+                    let has_path = self
+                        .quit_buffer_state(index)
+                        .map(|(_, p, _)| p)
+                        .unwrap_or(false);
+                    if has_path {
+                        self.save_queued_buffer(index);
+                        self.prompt_next_quit_save();
+                    } else {
+                        if index != self.active_buffer {
+                            self.show_buffer_in_active_window(index);
+                        }
+                        self.prompt_write_file(true);
                     }
                 } else if no {
-                    self.finish_quit(0);
-                }
-            }
-            ConfirmKind::QuitSaveUnnamed => {
-                if yes {
-                    self.prompt_write_file(true);
-                } else if no {
-                    self.finish_quit(0);
+                    self.quit_save_queue.retain(|queued| *queued != index);
+                    self.prompt_next_quit_save();
                 }
             }
             ConfirmKind::QuitUnsavedBuffers => {
@@ -3795,21 +4034,6 @@ impl Editor {
                 } else {
                     self.message = "Quit canceled".into();
                 }
-            }
-            ConfirmKind::QuitSaveHidden => {
-                if cancel {
-                    self.quit_save_queue.clear();
-                    self.message = "Quit canceled".into();
-                    return;
-                }
-                if let Some(index) = self.quit_save_queue.first().copied() {
-                    if yes {
-                        self.save_queued_hidden(index);
-                    } else {
-                        self.quit_save_queue.retain(|queued| *queued != index);
-                    }
-                }
-                self.prompt_next_hidden_save();
             }
             ConfirmKind::AbortCommit => {
                 if yes {
@@ -3820,7 +4044,7 @@ impl Editor {
             }
             ConfirmKind::EmptyCommit => {
                 if yes {
-                    self.request_hidden_saves(true);
+                    self.begin_quit_saves();
                 } else {
                     self.message = "Commit canceled".into();
                 }
@@ -3851,15 +4075,10 @@ impl Editor {
         }
     }
 
-    fn start_search(&mut self, dir: i32) {
-        self.search = Some(SearchState {
-            query: Vec::new(),
-            origin: self.buffer.point,
-            dir,
-            current: None,
-            wrapped: false,
-            case: None,
-        });
+    fn start_search(&mut self, dir: i32, regex: bool) {
+        let mut search = SearchState::new(dir, regex);
+        search.origin = self.buffer.point;
+        self.search = Some(search);
         self.message.clear();
     }
 
@@ -3895,9 +4114,10 @@ impl Editor {
                     self.abort_search();
                 }
                 'w' => {
-                    let start = match search.current {
-                        Some(p) => Point::new(p.row, p.col + search.query.len()),
-                        None => self.buffer.point,
+                    let start = match (search.current, search.match_end) {
+                        (_, Some(end)) => end,
+                        (Some(p), None) => Point::new(p.row, p.col + search.query.len()),
+                        (None, _) => self.buffer.point,
                     };
                     let line_len = self.buffer.lines[start.row].len();
                     let start = Point::new(start.row, start.col.min(line_len));
@@ -3931,10 +4151,11 @@ impl Editor {
                 }
                 '%' => {
                     let query = search.query_string();
+                    let regex = search.regex;
                     self.search = Some(search);
                     if !query.is_empty() {
                         self.finish_search(true);
-                        self.prompt_query_replace(Some(query));
+                        self.prompt_query_replace(Some((query, regex)));
                     }
                 }
                 _ => self.search = Some(search),
@@ -3968,11 +4189,59 @@ impl Editor {
         if search.query.is_empty() {
             self.buffer.set_point(search.origin);
             search.current = None;
+            search.match_end = None;
             search.wrapped = false;
+            search.invalid = false;
             self.search = Some(search);
             return;
         }
         let fold = search.fold();
+        if search.regex {
+            let Some(re) = crate::search::compile(&search.query, fold) else {
+                search.current = None;
+                search.match_end = None;
+                search.wrapped = false;
+                search.invalid = true;
+                self.search = Some(search);
+                return;
+            };
+            search.invalid = false;
+            let lines = &self.buffer.lines;
+            let found = if search.dir > 0 {
+                crate::search::regex_find_forward(lines, &re, search.origin)
+            } else {
+                crate::search::regex_find_backward(lines, &re, search.origin)
+            };
+            let (found, wrapped) = match found {
+                Some(hit) => (Some(hit), false),
+                None => {
+                    let hit = if search.dir > 0 {
+                        crate::search::regex_find_forward(lines, &re, Point::new(0, 0))
+                    } else {
+                        crate::search::regex_find_backward(
+                            lines,
+                            &re,
+                            Point::new(lines.len() - 1, lines.last().map_or(0, |l| l.len())),
+                        )
+                    };
+                    (hit, true)
+                }
+            };
+            match found {
+                Some((start, end, _)) => {
+                    self.buffer.set_point(start);
+                    search.current = Some(start);
+                    search.match_end = Some(end);
+                }
+                None => {
+                    search.current = None;
+                    search.match_end = None;
+                }
+            }
+            search.wrapped = wrapped && search.current.is_some();
+            self.search = Some(search);
+            return;
+        }
         let lines = &self.buffer.lines;
         let found = if search.dir > 0 {
             find_forward(lines, &search.query, search.origin, fold)
@@ -3993,8 +4262,10 @@ impl Editor {
         if let Some(p) = found {
             self.buffer.set_point(p);
             search.current = Some(p);
+            search.match_end = Some(Point::new(p.row, p.col + search.query.len()));
         } else {
             search.current = None;
+            search.match_end = None;
         }
         search.wrapped = wrapped && found.is_some();
         self.search = Some(search);
@@ -4010,6 +4281,58 @@ impl Editor {
         }
         search.dir = dir;
         let fold = search.fold();
+        if search.regex {
+            let Some(re) = crate::search::compile(&search.query, fold) else {
+                search.invalid = true;
+                search.current = None;
+                search.match_end = None;
+                self.search = Some(search);
+                return;
+            };
+            search.invalid = false;
+
+            let start = match (search.current, search.match_end, dir) {
+                (Some(_), Some(end), 1) if end != search.current.unwrap_or(end) => end,
+                (Some(cur), _, 1) => self.buffer.next_pos(cur).unwrap_or(Point::new(0, 0)),
+                (Some(cur), _, _) => cur,
+                (None, _, _) => search.origin,
+            };
+            let lines = &self.buffer.lines;
+            let found = if dir > 0 {
+                crate::search::regex_find_forward(lines, &re, start)
+            } else {
+                crate::search::regex_find_backward(lines, &re, start)
+            };
+            let (found, wrapped) = match found {
+                Some(hit) => (Some(hit), false),
+                None => {
+                    let hit = if dir > 0 {
+                        crate::search::regex_find_forward(lines, &re, Point::new(0, 0))
+                    } else {
+                        crate::search::regex_find_backward(
+                            lines,
+                            &re,
+                            Point::new(lines.len() - 1, lines.last().map_or(0, |l| l.len())),
+                        )
+                    };
+                    (hit, true)
+                }
+            };
+            match found {
+                Some((start, end, _)) => {
+                    self.buffer.set_point(start);
+                    search.current = Some(start);
+                    search.match_end = Some(end);
+                }
+                None => {
+                    search.current = None;
+                    search.match_end = None;
+                }
+            }
+            search.wrapped = wrapped && search.current.is_some();
+            self.search = Some(search);
+            return;
+        }
         let start = match (search.current, dir) {
             (Some(cur), 1) => self.buffer.next_pos(cur).unwrap_or(Point::new(0, 0)),
             (Some(cur), _) => cur,
@@ -4035,6 +4358,10 @@ impl Editor {
         if let Some(p) = found {
             self.buffer.set_point(p);
             search.current = Some(p);
+            search.match_end = Some(Point::new(p.row, p.col + search.query.len()));
+        } else {
+            search.current = None;
+            search.match_end = None;
         }
         search.wrapped = wrapped && found.is_some();
         self.search = Some(search);
@@ -4061,26 +4388,48 @@ impl Editor {
         self.message = "Quit".into();
     }
 
-    fn prompt_query_replace(&mut self, from: Option<String>) {
+    fn prompt_query_replace(&mut self, from: Option<(String, bool)>) {
         if self.refuse_in_dired() {
             return;
         }
         let minibuffer = match from {
             None => Minibuffer::new(
                 "Query replace: ",
-                PromptKind::QueryReplaceFrom { replace_all: false },
+                PromptKind::QueryReplaceFrom {
+                    replace_all: false,
+                    regex: false,
+                },
                 "",
             ),
-            Some(from) => Minibuffer::new(
-                format!("Query replace {from} with: "),
+            Some((from, regex)) => Minibuffer::new(
+                if regex {
+                    format!("Query replace regexp {from} with: ")
+                } else {
+                    format!("Query replace {from} with: ")
+                },
                 PromptKind::QueryReplaceTo {
                     from,
                     replace_all: false,
+                    regex,
                 },
                 "",
             ),
         };
         self.minibuffer = Some(minibuffer);
+    }
+
+    fn prompt_query_replace_regexp(&mut self) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        self.minibuffer = Some(Minibuffer::new(
+            "Query replace regexp: ",
+            PromptKind::QueryReplaceFrom {
+                replace_all: false,
+                regex: true,
+            },
+            "",
+        ));
     }
 
     fn prompt_replace_string(&mut self) {
@@ -4089,45 +4438,111 @@ impl Editor {
         }
         self.minibuffer = Some(Minibuffer::new(
             "Replace string: ",
-            PromptKind::QueryReplaceFrom { replace_all: true },
+            PromptKind::QueryReplaceFrom {
+                replace_all: true,
+                regex: false,
+            },
             "",
         ));
     }
 
-    fn begin_query_replace(&mut self, from: String, to: String) {
+    fn prompt_replace_regexp(&mut self) {
         if self.refuse_in_dired() {
             return;
         }
-        let pattern: Vec<char> = from.chars().collect();
-        let Some(cur) = find_forward(&self.buffer.lines, &pattern, self.buffer.point, true) else {
+        self.minibuffer = Some(Minibuffer::new(
+            "Replace regexp: ",
+            PromptKind::QueryReplaceFrom {
+                replace_all: true,
+                regex: true,
+            },
+            "",
+        ));
+    }
+
+    fn qr_find_next(
+        &self,
+        pattern: &str,
+        regex: bool,
+        from: Point,
+    ) -> Option<(Point, Point, Vec<Option<String>>)> {
+        if regex {
+            let re = crate::search::compile(&pattern.chars().collect::<Vec<_>>(), true)?;
+            crate::search::regex_find_forward(&self.buffer.lines, &re, from)
+        } else {
+            let chars: Vec<char> = pattern.chars().collect();
+            let start = find_forward(&self.buffer.lines, &chars, from, true)?;
+            let end = Point::new(start.row, start.col + chars.len());
+            Some((start, end, vec![Some(self.buffer.text_between(start, end))]))
+        }
+    }
+
+    fn expand_replacement(template: &str, groups: &[Option<String>]) -> String {
+        let mut out = String::new();
+        let mut chars = template.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some(digit @ '1'..='9') => {
+                    let index = digit.to_digit(10).unwrap_or(0) as usize;
+                    if let Some(text) = groups.get(index).and_then(Option::as_ref) {
+                        out.push_str(text);
+                    }
+                }
+                Some('&') => {
+                    if let Some(text) = groups.first().and_then(Option::as_ref) {
+                        out.push_str(text);
+                    }
+                }
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+
+    fn begin_query_replace(&mut self, from: String, to: String, regex: bool) {
+        if self.refuse_in_dired() {
+            return;
+        }
+        let Some((cur, end, _)) = self.qr_find_next(&from, regex, self.buffer.point) else {
             self.message = format!("No occurrence of {from}");
             return;
         };
         self.buffer.set_point(cur);
         self.message = format!("Query replacing {from} with {to}");
         self.query_replace = Some(QueryReplaceState {
-            pattern,
+            pattern: from,
+            regex,
             replacement: to,
             current: Some(cur),
+            current_end: Some(end),
             history: Vec::new(),
             count: 0,
         });
     }
 
-    fn replace_all_occurrences(&mut self, from: &str, to: &str) {
+    fn replace_all_occurrences(&mut self, from: &str, to: &str, regex: bool) {
         if self.refuse_in_dired() {
             return;
         }
-        let pattern: Vec<char> = from.chars().collect();
         let mut count = 0;
         let mut from_point = self.buffer.point;
-        while let Some(found) = find_forward(&self.buffer.lines, &pattern, from_point, true) {
-            let end = Point::new(found.row, found.col + pattern.len());
+        while let Some((found, end, groups)) = self.qr_find_next(from, regex, from_point) {
             let matched = self.buffer.text_between(found, end);
-            let replacement = case_preserve(&matched, to);
+            let expanded = Self::expand_replacement(to, &groups);
+            let replacement = case_preserve(&matched, &expanded);
             self.buffer.replace_range(found, end, &replacement);
             count += 1;
             from_point = Point::new(found.row, found.col + replacement.chars().count());
+            if from_point == found {
+                from_point = self.buffer.next_pos(end).unwrap_or(end);
+            }
         }
         self.message = if count > 0 {
             occurrences_message(count)
@@ -4178,23 +4593,30 @@ impl Editor {
         let Some(mut qr) = self.query_replace.take() else {
             return;
         };
-        let Some(cur) = qr.current else {
+        let (Some(cur), Some(end)) = (qr.current, qr.current_end) else {
             self.query_replace = Some(qr);
             return;
         };
-        let end = Point::new(cur.row, cur.col + qr.pattern.len());
         let matched = self.buffer.text_between(cur, end);
-        let replacement = case_preserve(&matched, &qr.replacement);
+        let groups = self
+            .qr_find_next(&qr.pattern, qr.regex, cur)
+            .map(|(_, _, groups)| groups)
+            .unwrap_or_default();
+        let expanded = Self::expand_replacement(&qr.replacement, &groups);
+        let replacement = case_preserve(&matched, &expanded);
         self.buffer.replace_range(cur, end, &replacement);
         qr.count += 1;
         qr.history.push(cur);
-        let after = Point::new(cur.row, cur.col + replacement.chars().count());
+        let mut after = Point::new(cur.row, cur.col + replacement.chars().count());
+        if after == cur {
+            after = self.buffer.next_pos(end).unwrap_or(end);
+        }
         self.buffer.set_point(after);
-        let next = find_forward(&self.buffer.lines, &qr.pattern, after, true);
-        match next {
-            Some(p) => {
-                qr.current = Some(p);
-                self.buffer.set_point(p);
+        match self.qr_find_next(&qr.pattern, qr.regex, after) {
+            Some((next, next_end, _)) => {
+                qr.current = Some(next);
+                qr.current_end = Some(next_end);
+                self.buffer.set_point(next);
                 self.query_replace = Some(qr);
             }
             None => {
@@ -4212,17 +4634,16 @@ impl Editor {
         let Some(mut qr) = self.query_replace.take() else {
             return;
         };
-        let Some(cur) = qr.current else {
+        let (Some(cur), Some(end)) = (qr.current, qr.current_end) else {
             self.query_replace = Some(qr);
             return;
         };
         qr.history.push(cur);
-        let from = Point::new(cur.row, cur.col + qr.pattern.len());
-        let next = find_forward(&self.buffer.lines, &qr.pattern, from, true);
-        match next {
-            Some(p) => {
-                qr.current = Some(p);
-                self.buffer.set_point(p);
+        match self.qr_find_next(&qr.pattern, qr.regex, end) {
+            Some((next, next_end, _)) => {
+                qr.current = Some(next);
+                qr.current_end = Some(next_end);
+                self.buffer.set_point(next);
                 self.query_replace = Some(qr);
             }
             None => {
@@ -4240,10 +4661,14 @@ impl Editor {
         let Some(mut qr) = self.query_replace.take() else {
             return;
         };
-        if let Some(cur) = qr.current {
-            let end = Point::new(cur.row, cur.col + qr.pattern.len());
+        if let (Some(cur), Some(end)) = (qr.current, qr.current_end) {
             let matched = self.buffer.text_between(cur, end);
-            let replacement = case_preserve(&matched, &qr.replacement);
+            let groups = self
+                .qr_find_next(&qr.pattern, qr.regex, cur)
+                .map(|(_, _, groups)| groups)
+                .unwrap_or_default();
+            let expanded = Self::expand_replacement(&qr.replacement, &groups);
+            let replacement = case_preserve(&matched, &expanded);
             self.buffer.replace_range(cur, end, &replacement);
             qr.count += 1;
         }
@@ -4257,17 +4682,30 @@ impl Editor {
         let Some(mut qr) = self.query_replace.take() else {
             return;
         };
-        while let Some(cur) = qr.current {
-            let end = Point::new(cur.row, cur.col + qr.pattern.len());
+        while let (Some(cur), Some(end)) = (qr.current, qr.current_end) {
             let matched = self.buffer.text_between(cur, end);
-            let replacement = case_preserve(&matched, &qr.replacement);
+            let groups = self
+                .qr_find_next(&qr.pattern, qr.regex, cur)
+                .map(|(_, _, groups)| groups)
+                .unwrap_or_default();
+            let expanded = Self::expand_replacement(&qr.replacement, &groups);
+            let replacement = case_preserve(&matched, &expanded);
             self.buffer.replace_range(cur, end, &replacement);
             qr.count += 1;
             self.buffer.end_command(None);
             self.buffer.begin_command();
-            let after = Point::new(cur.row, cur.col + replacement.chars().count());
+            let mut after = Point::new(cur.row, cur.col + replacement.chars().count());
+            if after == cur {
+                after = self.buffer.next_pos(end).unwrap_or(end);
+            }
             self.buffer.set_point(after);
-            qr.current = find_forward(&self.buffer.lines, &qr.pattern, after, true);
+            match self.qr_find_next(&qr.pattern, qr.regex, after) {
+                Some((next, next_end, _)) => {
+                    qr.current = Some(next);
+                    qr.current_end = Some(next_end);
+                }
+                None => break,
+            }
         }
         self.query_replace = None;
         self.message = occurrences_message(qr.count);
@@ -4279,7 +4717,16 @@ impl Editor {
         };
         match qr.history.pop() {
             Some(p) => {
-                qr.current = Some(p);
+                match self.qr_find_next(&qr.pattern, qr.regex, p) {
+                    Some((next, next_end, _)) if next == p => {
+                        qr.current = Some(next);
+                        qr.current_end = Some(next_end);
+                    }
+                    _ => {
+                        qr.current = Some(p);
+                        qr.current_end = None;
+                    }
+                }
                 self.buffer.set_point(p);
                 self.query_replace = Some(qr);
             }
@@ -4597,7 +5044,11 @@ impl Editor {
                         self.refresh_mode();
                         self.message = format!("Wrote {}", path.display());
                         if then_quit {
-                            self.request_hidden_saves(true);
+                            if self.quit_save_all || !self.quit_save_queue.is_empty() {
+                                self.prompt_next_quit_save();
+                            } else {
+                                self.begin_quit_saves();
+                            }
                         }
                     }
                     Err(e) => self.message = format!("Write failed: {e}"),
@@ -4613,30 +5064,36 @@ impl Editor {
             PromptKind::RectangleString => {
                 self.insert_string_rectangle(&text);
             }
-            PromptKind::QueryReplaceFrom { replace_all } => {
+            PromptKind::QueryReplaceFrom { replace_all, regex } => {
                 if text.is_empty() {
                     self.message = "Quit".into();
                     return;
                 }
-                let prompt = if replace_all {
-                    format!("Replace string {text} with: ")
-                } else {
-                    format!("Query replace {text} with: ")
+                let prompt = match (replace_all, regex) {
+                    (true, true) => format!("Replace regexp {text} with: "),
+                    (true, false) => format!("Replace string {text} with: "),
+                    (false, true) => format!("Query replace regexp {text} with: "),
+                    (false, false) => format!("Query replace {text} with: "),
                 };
                 self.minibuffer = Some(Minibuffer::new(
                     prompt,
                     PromptKind::QueryReplaceTo {
                         from: text,
                         replace_all,
+                        regex,
                     },
                     "",
                 ));
             }
-            PromptKind::QueryReplaceTo { from, replace_all } => {
+            PromptKind::QueryReplaceTo {
+                from,
+                replace_all,
+                regex,
+            } => {
                 if replace_all {
-                    self.replace_all_occurrences(&from, &text);
+                    self.replace_all_occurrences(&from, &text, regex);
                 } else {
-                    self.begin_query_replace(from, text);
+                    self.begin_query_replace(from, text, regex);
                 }
             }
             PromptKind::ZapToChar => {
@@ -5325,8 +5782,10 @@ impl Editor {
                 };
             }
             Cmd::Help => self.open_help(),
-            Cmd::SearchForward => self.start_search(1),
-            Cmd::SearchBackward => self.start_search(-1),
+            Cmd::SearchForward => self.start_search(1, false),
+            Cmd::SearchBackward => self.start_search(-1, false),
+            Cmd::SearchForwardRegexp => self.start_search(1, true),
+            Cmd::SearchBackwardRegexp => self.start_search(-1, true),
             Cmd::Beginning => self.buffer.move_buffer_start(),
             Cmd::End => self.buffer.move_buffer_end(),
             Cmd::SplitWindowBelow => self.split_window(SplitDir::AboveBelow),
@@ -5335,7 +5794,9 @@ impl Editor {
             Cmd::DeleteWindow => self.delete_window(),
             Cmd::DeleteOtherWindows => self.delete_other_windows(),
             Cmd::QueryReplace => self.prompt_query_replace(None),
+            Cmd::QueryReplaceRegexp => self.prompt_query_replace_regexp(),
             Cmd::ReplaceString => self.prompt_replace_string(),
+            Cmd::ReplaceRegexp => self.prompt_replace_regexp(),
             Cmd::TransposeLines => self.transpose_lines_cmd(),
             Cmd::JoinLine => self.join_line_cmd(),
             Cmd::FillParagraph => self.fill_paragraph_cmd(),
@@ -5353,6 +5814,45 @@ impl Editor {
             Cmd::KillBuffer => self.prompt_kill_buffer(),
             Cmd::ListBuffers => self.list_buffers(),
             Cmd::Repeat => self.repeat_command(),
+            Cmd::StartMacro => self.start_macro_recording(),
+            Cmd::EndMacro => {
+                if self.macro_recording {
+                    self.stop_macro_recording();
+                } else {
+                    self.message = "No macro recording".into();
+                }
+            }
+            Cmd::CallLastMacro => self.execute_last_macro(),
+        }
+
+        if !matches!(
+            command,
+            Cmd::Beginning
+                | Cmd::End
+                | Cmd::ForwardSentence
+                | Cmd::BackwardSentence
+                | Cmd::NextError
+                | Cmd::PreviousError
+                | Cmd::NextSpellingError
+                | Cmd::PreviousSpellingError
+                | Cmd::SetMark
+                | Cmd::CopyRegion
+                | Cmd::MarkWholeBuffer
+                | Cmd::MarkParagraph
+                | Cmd::ExchangePointAndMark
+                | Cmd::RectangleMarkMode
+                | Cmd::DeactivateMark
+                | Cmd::SearchForward
+                | Cmd::SearchBackward
+                | Cmd::GotoLine
+                | Cmd::OtherWindow
+                | Cmd::SplitWindowBelow
+                | Cmd::SplitWindowRight
+                | Cmd::TabNext
+                | Cmd::TabPrevious
+                | Cmd::Repeat
+        ) {
+            self.buffer.deactivate_mark();
         }
     }
 
@@ -5733,6 +6233,43 @@ mod tests {
     fn c_g_clears_a_pending_argument() {
         let mut ed = editor("a\nb\nc\nd\ne");
         ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl('g'));
+        ed.handle_key(Key::ctrl('n'));
+        assert_eq!(ed.buffer.point.row, 1);
+    }
+
+    #[test]
+    fn motion_keeps_the_region_active() {
+        let mut ed = editor("hello world");
+        ed.handle_key(Key::ctrl(' '));
+        ed.handle_key(Key::ctrl('f'));
+        ed.handle_key(Key::ctrl('f'));
+        assert_eq!(
+            ed.buffer.region(),
+            Some((Point::new(0, 0), Point::new(0, 2)))
+        );
+    }
+
+    #[test]
+    fn inserting_text_deactivates_the_mark_but_keeps_its_position() {
+        let mut ed = editor("hello");
+        ed.handle_key(Key::ctrl(' '));
+        ed.handle_key(Key::ctrl('f'));
+        ed.handle_key(Key::ch('X'));
+        assert!(ed.buffer.region().is_none());
+        assert_eq!(ed.buffer.mark, Some(Point::new(0, 0)));
+
+        ed.handle_key(Key::ctrl('d'));
+        assert_eq!(ed.buffer_text(), "hXllo");
+        ed.handle_key(Key::ctrl('w'));
+        assert_eq!(ed.buffer_text(), "llo");
+    }
+
+    #[test]
+    fn c_g_after_a_prefix_clears_a_pending_argument() {
+        let mut ed = editor("a\nb\nc\nd\ne");
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('g'));
         ed.handle_key(Key::ctrl('n'));
         assert_eq!(ed.buffer.point.row, 1);
@@ -7130,6 +7667,87 @@ mod tests {
     }
 
     #[test]
+    fn macro_records_and_replays_key_sequence() {
+        let mut ed = editor("");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('('));
+        for c in "ab".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch(')'));
+        assert!(!ed.macro_recording);
+        assert_eq!(ed.buffer_text(), "ab");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('e'));
+        assert_eq!(ed.buffer_text(), "abab");
+    }
+
+    #[test]
+    fn macro_replays_with_a_numeric_argument() {
+        let mut ed = editor("");
+        ed.handle_key(Key::code(KeyCode::F(3)));
+        ed.handle_key(Key::ch('x'));
+        ed.handle_key(Key::code(KeyCode::F(3)));
+        ed.handle_key(Key::ctrl('u'));
+        ed.handle_key(Key::ch('3'));
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('e'));
+        assert_eq!(ed.buffer_text(), "xxxx");
+    }
+
+    #[test]
+    fn executing_a_macro_without_recording_reports_it() {
+        let mut ed = editor("");
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ch('e'));
+        assert_eq!(ed.message, "No macro recorded");
+        assert_eq!(ed.buffer_text(), "");
+    }
+
+    #[test]
+    fn regexp_isearch_finds_pattern_matches() {
+        let mut ed = editor("foo bar1 baz foo2");
+        ed.handle_key(Key::meta_ctrl('s'));
+        for c in "foo\\d".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        assert_eq!(ed.buffer.point, Point::new(0, 13));
+        ed.handle_key(Key::ctrl('s'));
+        assert_eq!(ed.buffer.point, Point::new(0, 13));
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert_eq!(ed.buffer.point, Point::new(0, 13));
+    }
+
+    #[test]
+    fn regexp_isearch_invalid_pattern_reports_no_match() {
+        let mut ed = editor("foo");
+        ed.handle_key(Key::meta_ctrl('s'));
+        for c in "([a".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        assert!(ed.search.as_ref().is_some_and(|s| s.invalid));
+        assert!(ed.search.as_ref().is_some_and(|s| s.current.is_none()));
+        ed.handle_key(Key::code(KeyCode::Enter));
+    }
+
+    #[test]
+    fn query_replace_regexp_uses_backreferences() {
+        let mut ed = editor("foo1 bar2 foo3");
+        ed.handle_key(Key::meta_ctrl('%'));
+        for c in "(\\w+)(\\d)".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        for c in "\\2\\1".chars() {
+            ed.handle_key(Key::ch(c));
+        }
+        ed.handle_key(Key::code(KeyCode::Enter));
+        ed.handle_key(Key::ch('!'));
+        assert_eq!(ed.buffer_text(), "1foo 2bar 3foo");
+    }
+
+    #[test]
     fn search_leaves_an_inactive_mark() {
         let mut ed = editor("foo bar\nfoo baz");
         ed.handle_key(Key::ctrl('s'));
@@ -7174,7 +7792,11 @@ mod tests {
         ed.handle_key(Key::ctrl('x'));
         assert_eq!(ed.buffer.point, Point::new(0, 0));
         assert_eq!(ed.buffer.mark, Some(Point::new(1, 4)));
-        assert!(ed.buffer.region().is_none());
+
+        assert_eq!(
+            ed.buffer.region(),
+            Some((Point::new(0, 0), Point::new(1, 4)))
+        );
     }
 
     #[test]
@@ -7256,7 +7878,13 @@ mod tests {
         ed.handle_key(Key::ctrl('c'));
         assert!(!ed.should_quit);
         assert!(ed.prompt_for_quit().is_some());
+
         ed.handle_key(Key::ch('n'));
+        assert!(!ed.should_quit);
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Modified buffers remain")));
+        ed.handle_key(Key::ch('y'));
         assert!(ed.should_quit);
     }
 
@@ -7828,6 +8456,56 @@ mod tests {
     }
 
     #[test]
+    fn quit_bang_saves_every_modified_buffer() {
+        let dir = temp_dir();
+        let active_path = dir.join("active.txt");
+        let hidden_path = dir.join("hidden.txt");
+        fs::write(&active_path, "a\n").unwrap();
+        fs::write(&hidden_path, "h\n").unwrap();
+        let mut ed = editor_in(&dir, "");
+        ed.open_file(hidden_path.clone());
+        ed.handle_key(Key::ch('x'));
+        ed.open_file(active_path.clone());
+        ed.handle_key(Key::ch('y'));
+
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('c'));
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Save changes to active.txt")));
+        ed.handle_key(Key::ch('!'));
+        assert!(ed.should_quit);
+        assert_eq!(fs::read_to_string(&active_path).unwrap(), "ya\n");
+        assert_eq!(fs::read_to_string(&hidden_path).unwrap(), "xh\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quit_prompts_for_an_unnamed_hidden_buffer() {
+        let dir = temp_dir();
+        let target = dir.join("hidden-saved.txt");
+        let mut ed = editor("");
+        ed.handle_key(Key::ch('x'));
+        ed.new_tab();
+        ed.handle_key(Key::ctrl('x'));
+        ed.handle_key(Key::ctrl('c'));
+        assert!(!ed.should_quit);
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Save this buffer")));
+        ed.handle_key(Key::ch('y'));
+        assert!(ed.minibuffer.is_some());
+        ed.minibuffer
+            .as_mut()
+            .unwrap()
+            .set_text(&target.to_string_lossy());
+        ed.handle_key(Key::code(KeyCode::Enter));
+        assert!(ed.should_quit);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "x");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn quit_saves_a_hidden_buffer_when_asked() {
         let dir = temp_dir();
         let dirty = dir.join("dirty.txt");
@@ -7862,6 +8540,13 @@ mod tests {
             .is_some_and(|buffer| buffer.text() == "x")));
         ed.handle_key(Key::ctrl('x'));
         ed.handle_key(Key::ctrl('c'));
+
+        assert!(!ed.should_quit);
+        assert!(ed
+            .prompt_for_quit()
+            .is_some_and(|question| question.contains("Save this buffer")));
+        ed.handle_key(Key::ch('n'));
+        ed.handle_key(Key::ch('y'));
         assert!(ed.should_quit);
     }
 

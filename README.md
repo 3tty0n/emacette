@@ -79,7 +79,9 @@ A few keys to get going:
   previews each node.
 - `M-%` query-replace with per-match answers (`y`/`n`/`!`/`.`/`^`), and
   `M-x replace-string` for unconditional replacement; `C-x z` repeats the
-  last command.
+  last command. `C-M-s` searches and `C-M-%` replaces by regular
+  expression (with `\1` back-references), and `C-x (` / `C-x )` / `C-x e`
+  record and replay a keyboard macro.
 - Classic line and paragraph commands: `M-t`, `M-^`, `C-M-o`, `M-q`, `M-h`,
   `M-k`, `M-z`, `C-x C-o`, `C-x TAB`, and `C-M-\`.
 - Rectangle selection (`C-x SPC`) with kill, copy, yank, string, clear, and
@@ -199,7 +201,9 @@ documentation split by audience: user-facing behavior belongs under
   formatting.
 - Editor completion is prefix-based; there is no fuzzy matching.
 - Spell checking is English-only and needs a word list or hunspell dictionary.
-- No regex search, macros, org-mode, or Emacs Lisp extension language.
+- No org-mode or Emacs Lisp extension language. Regex search/replace is
+  single-line (Rust regex syntax); macros are in-memory only, one last
+  macro at a time.
 - Not intended for very large files: a 200k-line, 7.6 MB file takes about
   100 ms to first paint.
 

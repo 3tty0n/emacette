@@ -81,7 +81,12 @@ pub static HELP: &[HelpLine] = &[
         "show the undo tree; C-n/C-p step nodes, RET commits",
     ),
     HelpLine::Key("C-x z", "repeat the last command (z repeats again)"),
-    HelpLine::Key("M-%", "query replace"),
+    HelpLine::Key(
+        "C-x (  C-x )  C-x e",
+        "record / stop / replay a macro (F3, F4)",
+    ),
+    HelpLine::Key("C-M-s  C-M-r", "incremental search by regexp"),
+    HelpLine::Key("M-%  C-M-%", "query replace / query replace regexp"),
     HelpLine::Key("M-z", "zap to char"),
     HelpLine::Key("C-x C-o", "delete blank lines around point"),
     HelpLine::Key("C-x TAB  C-M-\\", "indent line / re-indent region"),

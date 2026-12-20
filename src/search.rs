@@ -1,3 +1,5 @@
+use regex::RegexBuilder;
+
 use crate::buffer::{Line, Point};
 
 #[derive(Clone, Debug)]
@@ -6,8 +8,28 @@ pub struct SearchState {
     pub origin: Point,
     pub dir: i32,
     pub current: Option<Point>,
+
+    pub match_end: Option<Point>,
     pub wrapped: bool,
     pub case: Option<bool>,
+    pub regex: bool,
+    pub invalid: bool,
+}
+
+impl SearchState {
+    pub fn new(dir: i32, regex: bool) -> Self {
+        Self {
+            query: Vec::new(),
+            origin: Point::default(),
+            dir,
+            current: None,
+            match_end: None,
+            wrapped: false,
+            case: None,
+            regex,
+            invalid: false,
+        }
+    }
 }
 
 impl SearchState {
@@ -96,6 +118,111 @@ pub fn find_backward(lines: &[Line], needle: &[char], from: Point, fold: bool) -
     best
 }
 
+pub fn compile(query: &[char], fold: bool) -> Option<regex::Regex> {
+    RegexBuilder::new(&query.iter().collect::<String>())
+        .case_insensitive(fold)
+        .build()
+        .ok()
+}
+
+fn line_text(line: &[char]) -> String {
+    line.iter().collect()
+}
+
+fn byte_offset(text: &str, char_col: usize) -> usize {
+    text.chars().take(char_col).map(char::len_utf8).sum()
+}
+
+fn char_index(text: &str, byte_pos: usize) -> usize {
+    text[..byte_pos].chars().count()
+}
+
+fn regex_captures_in_line(
+    line: &[char],
+    re: &regex::Regex,
+    from_col: usize,
+) -> Option<(usize, usize, Vec<Option<String>>)> {
+    let text = line_text(line);
+    let captures = re.captures_at(&text, byte_offset(&text, from_col.min(line.len())))?;
+    let whole = captures.get(0)?;
+    let start = char_index(&text, whole.start());
+    let end = char_index(&text, whole.end());
+    let groups = captures
+        .iter()
+        .map(|group| group.map(|m| m.as_str().to_string()))
+        .collect();
+    Some((start, end, groups))
+}
+
+fn regex_captures_in_line_from(
+    line: &[char],
+    re: &regex::Regex,
+    from_col: usize,
+) -> Option<(usize, usize, Vec<Option<String>>)> {
+    let (start, end, groups) = regex_captures_in_line(line, re, from_col)?;
+    (start >= from_col).then_some((start, end, groups))
+}
+
+pub fn regex_find_forward(
+    lines: &[Line],
+    re: &regex::Regex,
+    from: Point,
+) -> Option<(Point, Point, Vec<Option<String>>)> {
+    if lines.is_empty() {
+        return None;
+    }
+    let row = from.row.min(lines.len() - 1);
+    for (r, line) in lines.iter().enumerate().skip(row) {
+        let start_col = if r == row { from.col } else { 0 };
+        if let Some((start, end, groups)) = regex_captures_in_line_from(line, re, start_col) {
+            return Some((Point::new(r, start), Point::new(r, end), groups));
+        }
+    }
+    None
+}
+
+pub fn regex_find_backward(
+    lines: &[Line],
+    re: &regex::Regex,
+    from: Point,
+) -> Option<(Point, Point, Vec<Option<String>>)> {
+    if lines.is_empty() {
+        return None;
+    }
+    let row = from.row.min(lines.len() - 1);
+    for r in (0..=row).rev() {
+        let limit = if r == row { from.col } else { lines[r].len() };
+        let text = line_text(&lines[r]);
+        let mut best: Option<(usize, usize, Vec<Option<String>>)> = None;
+        for captures in re.captures_iter(&text) {
+            let Some(whole) = captures.get(0) else {
+                continue;
+            };
+            let start = char_index(&text, whole.start());
+            if start >= limit {
+                break;
+            }
+            let end = char_index(&text, whole.end());
+            let groups = captures
+                .iter()
+                .map(|group| group.map(|m| m.as_str().to_string()))
+                .collect();
+            best = Some((start, end, groups));
+        }
+        if let Some((start, end, groups)) = best {
+            return Some((Point::new(r, start), Point::new(r, end), groups));
+        }
+    }
+    None
+}
+
+pub fn all_in_line_regex(line: &[char], re: &regex::Regex) -> Vec<(usize, usize)> {
+    let text = line_text(line);
+    re.find_iter(&text)
+        .map(|m| (char_index(&text, m.start()), char_index(&text, m.end())))
+        .collect()
+}
+
 pub fn find_last(lines: &[Line], needle: &[char], fold: bool) -> Option<Point> {
     if needle.is_empty() || lines.is_empty() {
         return None;
@@ -155,6 +282,36 @@ mod tests {
         );
         assert_eq!(
             find_forward(&l, &needle, Point::new(0, 0), false),
+            Some(Point::new(0, 4))
+        );
+    }
+
+    #[test]
+    fn regex_forward_backward_and_captures() {
+        let l = lines("foo bar1 baz foo2\nbar3 foo");
+        let re = compile(&"foo(\\d*)".chars().collect::<Vec<_>>(), true).unwrap();
+        let (start, end, groups) = regex_find_forward(&l, &re, Point::new(0, 0)).unwrap();
+        assert_eq!((start, end), (Point::new(0, 0), Point::new(0, 3)));
+        assert_eq!(groups, vec![Some("foo".into()), Some("".into())]);
+        let (start, end, groups) = regex_find_forward(&l, &re, Point::new(0, 1)).unwrap();
+        assert_eq!((start, end), (Point::new(0, 13), Point::new(0, 17)));
+        assert_eq!(groups[1].as_deref(), Some("2"));
+        let (start, end, _) = regex_find_backward(&l, &re, Point::new(1, 4)).unwrap();
+        assert_eq!((start, end), (Point::new(0, 13), Point::new(0, 17)));
+        assert_eq!(all_in_line_regex(&l[0], &re), vec![(0, 3), (13, 17)]);
+    }
+
+    #[test]
+    fn regex_invalid_pattern_does_not_compile() {
+        assert!(compile(&"([a".chars().collect::<Vec<_>>(), true).is_none());
+    }
+
+    #[test]
+    fn regex_case_insensitive_matches_fold() {
+        let l = lines("Foo foo");
+        let re = compile(&"foo".chars().collect::<Vec<_>>(), true).unwrap();
+        assert_eq!(
+            regex_find_forward(&l, &re, Point::new(0, 1)).map(|(s, _, _)| s),
             Some(Point::new(0, 4))
         );
     }

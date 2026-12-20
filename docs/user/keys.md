@@ -111,7 +111,13 @@ scroll position. `C-x C-f` opens a file in the current pane. See
   (or `M-f`/`M-b`) step to a node's first child or parent, and `M-<`/`M->`
   jump to the root or the newest node.
 - `C-x z` — repeat the last command; type `z` again to repeat it more times.
-- `M-%` — query replace (see below).
+- `C-x (` / `C-x )` (or `F3` to toggle) — record a keyboard macro; `C-x e`
+  (or `F4`) replays the last macro, with a numeric argument repeating it.
+  `C-g` while recording aborts and discards the macro.
+- `C-M-s` / `C-M-r` — incremental search by regular expression
+  (Rust regex syntax; `M-x isearch-forward-regexp`).
+- `M-%` — query replace (see below); `C-M-%` — query replace by regexp,
+  with `\1`..`\9` back-references in the replacement.
 - `M-z` — zap to char: kill through the next occurrence of a character.
 - `C-x C-o` — delete the blank lines around point.
 - `C-x TAB` — shift the region or current line right by `tab_width` columns

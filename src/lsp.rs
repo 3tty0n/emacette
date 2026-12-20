@@ -353,6 +353,15 @@ impl Drop for LspClient {
     }
 }
 
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+
+fn parse_content_length(line: &str) -> Option<usize> {
+    line.strip_prefix("Content-Length:")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|length| *length <= MAX_MESSAGE_BYTES)
+}
+
 fn reader_loop(stdout: std::process::ChildStdout, tx: mpsc::Sender<ReaderEvent>) {
     let mut reader = BufReader::new(stdout);
     loop {
@@ -363,15 +372,19 @@ fn reader_loop(stdout: std::process::ChildStdout, tx: mpsc::Sender<ReaderEvent>)
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
+            if header.len() > MAX_HEADER_LINE_BYTES {
+                return;
+            }
             let line = header.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
                 break;
             }
-            if let Some(value) = line
-                .strip_prefix("Content-Length:")
-                .and_then(|value| value.trim().parse::<usize>().ok())
-            {
-                content_length = Some(value);
+            if line.starts_with("Content-Length:") {
+                match parse_content_length(line) {
+                    Some(value) => content_length = Some(value),
+
+                    None => return,
+                }
             }
         }
         let Some(length) = content_length else {
@@ -631,6 +644,21 @@ mod tests {
                 "snippet".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn parses_content_length_with_a_cap() {
+        assert_eq!(parse_content_length("Content-Length: 42"), Some(42));
+        assert_eq!(
+            parse_content_length(&format!("Content-Length: {}", MAX_MESSAGE_BYTES)),
+            Some(MAX_MESSAGE_BYTES)
+        );
+        assert_eq!(
+            parse_content_length(&format!("Content-Length: {}", MAX_MESSAGE_BYTES + 1)),
+            None
+        );
+        assert_eq!(parse_content_length("Content-Length: nope"), None);
+        assert_eq!(parse_content_length("Content-Type: json"), None);
     }
 
     #[test]

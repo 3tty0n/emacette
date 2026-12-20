@@ -3,13 +3,25 @@ use crate::buffer::Point;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     FindFile,
-    WriteFile { then_quit: bool },
+    WriteFile {
+        then_quit: bool,
+    },
     GotoLine,
     Mx,
-    SpellReplace { start: Point, end: Point },
+    SpellReplace {
+        start: Point,
+        end: Point,
+    },
     RectangleString,
-    QueryReplaceFrom { replace_all: bool },
-    QueryReplaceTo { from: String, replace_all: bool },
+    QueryReplaceFrom {
+        replace_all: bool,
+        regex: bool,
+    },
+    QueryReplaceTo {
+        from: String,
+        replace_all: bool,
+        regex: bool,
+    },
     ZapToChar,
     SetFillColumn,
     SwitchToBuffer,

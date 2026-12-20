@@ -302,6 +302,12 @@ fn quit_confirmation_can_be_cancelled_and_declined() {
     assert!(!ed.should_quit);
     press(&mut ed, &[Key::ctrl('x'), Key::ctrl('c')]);
     press(&mut ed, &[Key::ch('n')]);
+    assert!(!ed.should_quit);
+    assert!(ed
+        .prompt_for_quit()
+        .unwrap()
+        .contains("Modified buffers remain"));
+    press(&mut ed, &[Key::ch('y')]);
     assert!(ed.should_quit);
     assert_eq!(ed.exit_code, 0);
 }

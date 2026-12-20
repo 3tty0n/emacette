@@ -593,8 +593,9 @@ impl Buffer {
         self.path = Some(path.to_path_buf());
         self.modified = false;
         self.saved_text = text;
+
         if let Some(undo_path) = self.undo_path() {
-            fs::write(&undo_path, Self::encode_undo_tree(&self.undo, self.current))?;
+            let _ = fs::write(&undo_path, Self::encode_undo_tree(&self.undo, self.current));
         }
         Ok(())
     }
@@ -673,7 +674,10 @@ impl Buffer {
     }
 
     pub fn move_line_end(&mut self) {
-        self.point.col = self.lines[self.point.row].len();
+        let Some(line) = self.lines.get(self.point.row) else {
+            return;
+        };
+        self.point.col = line.len();
         self.goal_col = None;
         self.last_yank = None;
     }
@@ -699,7 +703,10 @@ impl Buffer {
     }
 
     pub fn back_to_indentation(&mut self) {
-        let indent = self.lines[self.point.row]
+        let Some(line) = self.lines.get(self.point.row) else {
+            return;
+        };
+        let indent = line
             .iter()
             .take_while(|c| **c == ' ' || **c == '\t')
             .count();
@@ -709,7 +716,8 @@ impl Buffer {
     }
 
     pub fn next_pos(&self, p: Point) -> Option<Point> {
-        if p.col < self.lines[p.row].len() {
+        let line = self.lines.get(p.row)?;
+        if p.col < line.len() {
             Some(Point::new(p.row, p.col + 1))
         } else if p.row + 1 < self.lines.len() {
             Some(Point::new(p.row + 1, 0))
@@ -719,17 +727,21 @@ impl Buffer {
     }
 
     pub fn prev_pos(&self, p: Point) -> Option<Point> {
+        if p.row >= self.lines.len() {
+            return None;
+        }
         if p.col > 0 {
             Some(Point::new(p.row, p.col - 1))
         } else if p.row > 0 {
-            Some(Point::new(p.row - 1, self.lines[p.row - 1].len()))
+            let line = self.lines.get(p.row - 1)?;
+            Some(Point::new(p.row - 1, line.len()))
         } else {
             None
         }
     }
 
     fn char_after(&self, p: Point) -> Option<char> {
-        let line = &self.lines[p.row];
+        let line = self.lines.get(p.row)?;
         if p.col < line.len() {
             Some(line[p.col])
         } else if p.row + 1 < self.lines.len() {
@@ -741,7 +753,7 @@ impl Buffer {
 
     fn char_before(&self, p: Point) -> Option<char> {
         if p.col > 0 {
-            Some(self.lines[p.row][p.col - 1])
+            Some(self.lines.get(p.row)?.get(p.col - 1).copied()?)
         } else if p.row > 0 {
             Some('\n')
         } else {
@@ -815,6 +827,9 @@ impl Buffer {
     }
 
     pub fn end_command(&mut self, coalesce: Option<Coalesce>) {
+        if self.current >= self.undo.len() {
+            self.current = 0;
+        }
         if coalesce.is_none() && self.current > 0 {
             self.undo[self.current].group.coalesce = None;
         }
@@ -850,8 +865,24 @@ impl Buffer {
                 .max_by_key(|&node_id| Self::undo_depth_of(&self.undo, node_id))
                 .unwrap();
             let parent = self.undo[deepest].parent.unwrap_or(0);
+
+            for node in self.undo.iter_mut().skip(deepest + 1) {
+                if node.parent == Some(deepest) {
+                    node.parent = Some(parent);
+                }
+                if let Some(p) = node.parent {
+                    if p > deepest {
+                        node.parent = Some(p - 1);
+                    }
+                }
+            }
             self.undo.remove(deepest);
-            self.redo.retain(|id| *id < deepest);
+            self.redo.retain(|id| *id != deepest);
+            for id in self.redo.iter_mut() {
+                if *id > deepest {
+                    *id -= 1;
+                }
+            }
             if self.current >= deepest {
                 self.current = if self.current > deepest {
                     self.current - 1
@@ -868,9 +899,13 @@ impl Buffer {
     fn undo_depth_of(undo: &[UndoNode], node_id: usize) -> usize {
         let mut depth = 0usize;
         let mut current = node_id;
-        while current > 0 {
+
+        while current > 0 && depth <= undo.len() {
+            let Some(node) = undo.get(current) else {
+                break;
+            };
             depth += 1;
-            current = undo[current].parent.unwrap_or(0);
+            current = node.parent.unwrap_or(0);
         }
         depth
     }
@@ -919,11 +954,15 @@ impl Buffer {
     }
 
     pub fn undo(&mut self) -> bool {
+        let Some(node) = self.undo.get(self.current) else {
+            self.current = 0;
+            return false;
+        };
         if self.current == 0 {
             return false;
         }
-        let group = self.undo[self.current].group.clone();
-        let parent = self.undo[self.current].parent.unwrap_or(0);
+        let group = node.group.clone();
+        let parent = node.parent.unwrap_or(0);
         self.redo.push(self.current);
         self.apply_undo(&group);
         self.current = parent;
@@ -934,7 +973,10 @@ impl Buffer {
         let Some(id) = self.redo.pop() else {
             return false;
         };
-        let group = self.undo[id].group.clone();
+        let Some(node) = self.undo.get(id) else {
+            return false;
+        };
+        let group = node.group.clone();
         self.apply_redo(&group);
         self.current = id;
         true
@@ -943,9 +985,12 @@ impl Buffer {
     pub fn undo_depth(&self) -> usize {
         let mut depth = 0;
         let mut current = self.current;
-        while current > 0 {
+        while current > 0 && depth <= self.undo.len() {
+            let Some(node) = self.undo.get(current) else {
+                break;
+            };
             depth += 1;
-            current = self.undo[current].parent.unwrap_or(0);
+            current = node.parent.unwrap_or(0);
         }
         depth
     }
@@ -998,18 +1043,17 @@ impl Buffer {
         out
     }
 
-    fn decode_line(encoded: &str) -> Line {
-        let len = encoded.len() / 6;
-        let bytes = encoded.as_bytes();
-        let mut line: Line = Vec::with_capacity(len);
-        for index in 0..len {
-            let start = index * 6;
-            let end = start + 6;
-            let hex = std::str::from_utf8(&bytes[start..end]).unwrap();
-            let value = u32::from_str_radix(hex, 16).unwrap();
-            line.push(char::from_u32(value).unwrap());
+    fn decode_line(encoded: &str) -> Option<Line> {
+        if encoded.len() % 6 != 0 {
+            return None;
         }
-        line
+        let mut line: Line = Vec::with_capacity(encoded.len() / 6);
+        for chunk in encoded.as_bytes().chunks_exact(6) {
+            let hex = std::str::from_utf8(chunk).ok()?;
+            let value = u32::from_str_radix(hex, 16).ok()?;
+            line.push(char::from_u32(value)?);
+        }
+        Some(line)
     }
 
     fn encode_lines(lines: &[Line]) -> String {
@@ -1020,12 +1064,11 @@ impl Buffer {
             .join(";")
     }
 
-    fn decode_lines(encoded: &str) -> Vec<Line> {
-        let mut out: Vec<Line> = Vec::new();
-        for encoded in encoded.split(';').filter(|encoded| !encoded.is_empty()) {
-            out.push(Self::decode_line(encoded));
-        }
-        out
+    fn decode_lines(encoded: &str) -> Option<Vec<Line>> {
+        encoded
+            .split(';')
+            .map(Self::decode_line)
+            .collect::<Option<Vec<_>>>()
     }
 
     fn encode_undo_tree(undo: &[UndoNode], current: usize) -> String {
@@ -1062,6 +1105,7 @@ impl Buffer {
     }
 
     fn undo_from_persisted(&self, text: &str) -> (Vec<UndoNode>, usize, Vec<usize>) {
+        let discard = (Vec::new(), 0usize, Vec::new());
         let lines: Vec<&str> = text.lines().collect();
         let mut current = 0usize;
         let mut redo: Vec<usize> = Vec::new();
@@ -1069,7 +1113,10 @@ impl Buffer {
         let mut index = 0usize;
         if let Some(line) = lines.first() {
             if let Some(id) = line.strip_prefix("current ") {
-                current = id.parse().unwrap_or(0);
+                match id.parse::<usize>() {
+                    Ok(value) => current = value,
+                    Err(_) => return discard,
+                }
             }
         }
         while index < lines.len() {
@@ -1083,21 +1130,39 @@ impl Buffer {
             }
             if let Some(rest) = line.strip_prefix("node ") {
                 let fields: Vec<&str> = rest.split(' ').collect();
-                let parent = fields[0].parse::<usize>().unwrap_or(0);
+                if fields.len() != 7 {
+                    return discard;
+                }
+                let parent = if fields[0] == "-1" {
+                    0
+                } else {
+                    match fields[0].parse::<usize>() {
+                        Ok(value) => value,
+                        Err(_) => return discard,
+                    }
+                };
+
+                if parent > nodes.len() {
+                    return discard;
+                }
                 let coalesce = match fields[1] {
                     "insert" => Some(Coalesce::Insert),
                     "delete" => Some(Coalesce::Delete),
                     _ => None,
                 };
-                let before = Point::new(
-                    fields[2].parse().unwrap_or(0),
-                    fields[3].parse().unwrap_or(0),
-                );
-                let after = Point::new(
-                    fields[4].parse().unwrap_or(0),
-                    fields[5].parse().unwrap_or(0),
-                );
-                let nchanges = fields[6].parse().unwrap_or(0);
+                let parse_point = |row: &str, col: &str| -> Option<Point> {
+                    Some(Point::new(row.parse().ok()?, col.parse().ok()?))
+                };
+                let (Some(before), Some(after), Ok(nchanges)) = (
+                    parse_point(fields[2], fields[3]),
+                    parse_point(fields[4], fields[5]),
+                    fields[6].parse::<usize>(),
+                ) else {
+                    return discard;
+                };
+                if index + 1 + nchanges > lines.len() {
+                    return discard;
+                }
                 let mut group = UndoGroup {
                     changes: Vec::new(),
                     before,
@@ -1106,15 +1171,23 @@ impl Buffer {
                 };
                 index += 1;
                 for _ in 0..nchanges {
-                    let change_line = lines[index];
-                    let fields: Vec<&str> = change_line
-                        .strip_prefix("change ")
-                        .unwrap()
-                        .split(' ')
-                        .collect();
-                    let row = fields[0].parse().unwrap_or(0);
-                    let old = Self::decode_lines(fields[1]);
-                    let new = Self::decode_lines(fields[2]);
+                    let Some(change_line) = lines.get(index) else {
+                        return discard;
+                    };
+                    let Some(rest) = change_line.strip_prefix("change ") else {
+                        return discard;
+                    };
+                    let fields: Vec<&str> = rest.split(' ').collect();
+                    if fields.len() != 3 {
+                        return discard;
+                    }
+                    let (Ok(row), Some(old), Some(new)) = (
+                        fields[0].parse::<usize>(),
+                        Self::decode_lines(fields[1]),
+                        Self::decode_lines(fields[2]),
+                    ) else {
+                        return discard;
+                    };
                     group.changes.push(Change { row, old, new });
                     index += 1;
                 }
@@ -1122,10 +1195,17 @@ impl Buffer {
                     parent: Some(parent),
                     group,
                 });
+                if nodes.len() > 5000 {
+                    return discard;
+                }
                 continue;
             }
             index += 1;
         }
+        if current > nodes.len() {
+            return discard;
+        }
+        redo.retain(|id| *id >= 1 && *id <= nodes.len());
         (nodes, current, redo)
     }
 
@@ -1431,8 +1511,11 @@ impl Buffer {
         self.rectangle_mode = false;
     }
 
+    pub fn mark_active(&self) -> bool {
+        self.mark_active
+    }
+
     pub fn deactivate_mark(&mut self) {
-        self.mark = None;
         self.mark_active = false;
         self.rectangle_mode = false;
     }
@@ -1443,6 +1526,7 @@ impl Buffer {
         };
         self.mark = Some(self.point);
         self.point = mark;
+        self.mark_active = true;
         self.goal_col = None;
         true
     }
@@ -1849,6 +1933,9 @@ impl Buffer {
     }
 
     pub fn paragraph_bounds(&self, p: Point) -> Option<(usize, usize)> {
+        if p.row >= self.lines.len() {
+            return None;
+        }
         if !Self::is_blank_line(&self.lines[p.row]) {
             let mut first = p.row;
             while first > 0 && !Self::is_blank_line(&self.lines[first - 1]) {
@@ -1942,6 +2029,8 @@ impl Buffer {
     }
 
     pub fn backward_sentence_point(&self, from: Point) -> Point {
+        let row = from.row.min(self.lines.len() - 1);
+        let from = Point::new(row, from.col.min(self.lines[row].len()));
         let (first, last) = if Self::is_blank_line(&self.lines[from.row]) {
             let mut row = from.row;
             while row > 0 && Self::is_blank_line(&self.lines[row]) {
@@ -1956,7 +2045,10 @@ impl Buffer {
             }
             (start, row)
         } else {
-            self.paragraph_bounds(from).unwrap()
+            match self.paragraph_bounds(from) {
+                Some(bounds) => bounds,
+                None => (0, self.lines.len() - 1),
+            }
         };
         let mut row = from.row;
         loop {
@@ -2886,7 +2978,7 @@ mod tests {
     }
 
     #[test]
-    fn deactivate_mark_ends_the_region() {
+    fn deactivate_mark_ends_the_region_but_keeps_the_mark() {
         let mut buf = buffer("abcdef");
         buf.point = Point::new(0, 1);
         buf.set_mark();
@@ -2894,7 +2986,15 @@ mod tests {
         assert_eq!(buf.region(), Some((Point::new(0, 1), Point::new(0, 4))));
         buf.deactivate_mark();
         assert!(buf.region().is_none());
-        assert!(buf.point_mark_range().is_none());
+
+        assert_eq!(
+            buf.point_mark_range(),
+            Some((Point::new(0, 1), Point::new(0, 4)))
+        );
+        assert!(buf.exchange_point_and_mark());
+        assert_eq!(buf.point, Point::new(0, 1));
+        assert_eq!(buf.mark, Some(Point::new(0, 4)));
+        assert_eq!(buf.region(), Some((Point::new(0, 1), Point::new(0, 4))));
     }
 
     fn select_rectangle(buf: &mut Buffer, from: Point, to: Point) {
@@ -3404,6 +3504,89 @@ mod tests {
         assert_eq!(reloaded.text(), "hello");
         assert!(reloaded.redo());
         assert_eq!(reloaded.text(), "worldhello");
+    }
+
+    #[test]
+    fn corrupt_undo_files_are_discarded_on_open() {
+        let cases: [(&str, &str); 6] = [
+            (
+                "bad-hex",
+                "current 1\nnode 0 insert 0 0 0 1 1\nchange 0 zzzzzz 0078\n",
+            ),
+            (
+                "truncated",
+                "current 1\nnode 0 insert 0 0 0 1 2\nchange 0 0078 0079\n",
+            ),
+            ("short-node", "current 1\nnode 0 insert\n"),
+            ("dangling-parent", "current 1\nnode 7 insert 0 0 0 1 0\n"),
+            ("current-out-of-range", "current 9\n"),
+            (
+                "surrogate",
+                "current 1\nnode 0 insert 0 0 0 1 1\nchange 0 d800 0078\n",
+            ),
+        ];
+        for (name, persisted) in cases {
+            let dir = save_test_dir(&format!("undo-corrupt-{name}"));
+            let path = dir.join("note.txt");
+            fs::write(&path, "hello").unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.emacette-undo", path.display())),
+                persisted,
+            )
+            .unwrap();
+            let mut reloaded = Buffer::open(&path).unwrap();
+            assert_eq!(reloaded.text(), "hello", "{name}");
+            assert!(!reloaded.undo(), "{name}");
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn undo_roundtrip_keeps_empty_lines() {
+        let dir = save_test_dir("undo-empty-lines");
+        let path = dir.join("note.txt");
+        let mut buf = Buffer::from_text("a\n\nb", Some(path.clone()));
+        buf.set_point(Point::new(1, 0));
+        buf.begin_command();
+        buf.insert_char('x');
+        buf.end_command(None);
+        buf.save().unwrap();
+        let mut reloaded = Buffer::open(&path).unwrap();
+        assert_eq!(reloaded.text(), "a\nx\nb");
+        assert!(reloaded.undo());
+        assert_eq!(reloaded.text(), "a\n\nb");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_succeeds_when_the_undo_file_is_read_only() {
+        let dir = save_test_dir("undo-readonly");
+        let path = dir.join("file.txt");
+        let mut buf = Buffer::from_text("one", Some(path.clone()));
+        buf.save().unwrap();
+        let undo_path = PathBuf::from(format!("{}.emacette-undo", path.display()));
+        fs::set_permissions(&undo_path, fs::Permissions::from_mode(0o444)).unwrap();
+        buf.begin_command();
+        buf.insert_char('2');
+        buf.end_command(None);
+        buf.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "2one");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn out_of_range_point_helpers_do_not_panic() {
+        let mut buf = buffer("hi");
+        buf.point = Point::new(9, 9);
+        buf.back_to_indentation();
+        assert_eq!(buf.next_pos(Point::new(9, 0)), None);
+        assert_eq!(buf.prev_pos(Point::new(9, 0)), None);
+        assert_eq!(buf.paragraph_bounds(Point::new(9, 0)), None);
+        assert_eq!(
+            buf.backward_sentence_point(Point::new(9, 9)),
+            Point::new(0, 0)
+        );
     }
 
     #[test]
