@@ -13,6 +13,8 @@ pub struct LanguageConfig {
     pub highlight_trailing_ws: Option<bool>,
     pub auto_indent: Option<bool>,
     pub auto_fill: Option<bool>,
+    pub auto_fill_on_save: Option<bool>,
+    pub delete_trailing_whitespace_on_save: Option<bool>,
     pub fill_column: Option<usize>,
     pub truncate_lines: Option<bool>,
     pub editor_completion: Option<bool>,
@@ -33,6 +35,8 @@ pub struct Settings {
     pub highlight_trailing_ws: bool,
     pub auto_indent: bool,
     pub auto_fill: bool,
+    pub auto_fill_on_save: bool,
+    pub delete_trailing_whitespace_on_save: bool,
     pub fill_column: usize,
     pub truncate_lines: bool,
     pub editor_completion: bool,
@@ -53,6 +57,8 @@ pub struct Config {
     pub highlight_trailing_ws: bool,
     pub auto_indent: bool,
     pub auto_fill: bool,
+    pub auto_fill_on_save: bool,
+    pub delete_trailing_whitespace_on_save: bool,
     pub fill_column: usize,
     pub truncate_lines: bool,
     pub editor_completion: bool,
@@ -79,6 +85,8 @@ impl Default for Config {
             highlight_trailing_ws: true,
             auto_indent: true,
             auto_fill: false,
+            auto_fill_on_save: false,
+            delete_trailing_whitespace_on_save: false,
             fill_column: 70,
             truncate_lines: true,
             editor_completion: false,
@@ -178,6 +186,11 @@ impl Config {
             ),
             auto_indent: pick_bool(|config| config.auto_indent, self.auto_indent),
             auto_fill: pick_bool(|config| config.auto_fill, self.auto_fill),
+            auto_fill_on_save: pick_bool(|config| config.auto_fill_on_save, self.auto_fill_on_save),
+            delete_trailing_whitespace_on_save: pick_bool(
+                |config| config.delete_trailing_whitespace_on_save,
+                self.delete_trailing_whitespace_on_save,
+            ),
             fill_column: pick_usize(|config| config.fill_column, self.fill_column),
             truncate_lines: pick_bool(|config| config.truncate_lines, self.truncate_lines),
             editor_completion,
@@ -239,6 +252,20 @@ fn apply_global_key(config: &mut Config, key: &str, value: &str) {
         "auto_fill" | "auto-fill" | "auto_fill_mode" | "auto-fill-mode" => {
             if let Some(b) = parse_bool(value) {
                 config.auto_fill = b;
+            }
+        }
+        "auto_fill_on_save" | "auto-fill-on-save" | "wrap_on_save" | "wrap-on-save"
+        | "fill_on_save" | "fill-on-save" => {
+            if let Some(b) = parse_bool(value) {
+                config.auto_fill_on_save = b;
+            }
+        }
+        "delete_trailing_whitespace_on_save"
+        | "delete-trailing-whitespace-on-save"
+        | "trim_trailing_whitespace_on_save"
+        | "trim-trailing-whitespace-on-save" => {
+            if let Some(b) = parse_bool(value) {
+                config.delete_trailing_whitespace_on_save = b;
             }
         }
         "fill_column" | "fill-column" => {
@@ -333,6 +360,20 @@ fn apply_language_key(config: &mut LanguageConfig, key: &str, value: &str) {
         "auto_fill" | "auto-fill" | "auto_fill_mode" | "auto-fill-mode" => {
             if let Some(b) = parse_bool(value) {
                 config.auto_fill = Some(b);
+            }
+        }
+        "auto_fill_on_save" | "auto-fill-on-save" | "wrap_on_save" | "wrap-on-save"
+        | "fill_on_save" | "fill-on-save" => {
+            if let Some(b) = parse_bool(value) {
+                config.auto_fill_on_save = Some(b);
+            }
+        }
+        "delete_trailing_whitespace_on_save"
+        | "delete-trailing-whitespace-on-save"
+        | "trim_trailing_whitespace_on_save"
+        | "trim-trailing-whitespace-on-save" => {
+            if let Some(b) = parse_bool(value) {
+                config.delete_trailing_whitespace_on_save = Some(b);
             }
         }
         "fill_column" | "fill-column" => {
@@ -694,6 +735,36 @@ mod tests {
         config.parse("[lisp]\nauto_pairs = false\n");
         assert!(!config.settings_for(Lang::Lisp).auto_pairs);
         assert!(config.settings_for(Lang::Rust).auto_pairs);
+    }
+
+    #[test]
+    fn save_cleanup_options_default_off_and_parse_per_language() {
+        let config = Config::default();
+        assert!(!config.auto_fill_on_save);
+        assert!(!config.delete_trailing_whitespace_on_save);
+        assert!(!config.settings_for(Lang::Rust).auto_fill_on_save);
+        assert!(
+            !config
+                .settings_for(Lang::Rust)
+                .delete_trailing_whitespace_on_save
+        );
+
+        let mut config = Config::default();
+        config.parse(
+            "auto_fill_on_save = true\ndelete-trailing-whitespace-on-save = yes\n\
+             [markdown]\nauto_fill_on_save = false\ntrim_trailing_whitespace_on_save = on\n",
+        );
+        assert!(config.auto_fill_on_save);
+        assert!(config.delete_trailing_whitespace_on_save);
+        assert!(config.settings_for(Lang::Rust).auto_fill_on_save);
+        assert!(
+            config
+                .settings_for(Lang::Rust)
+                .delete_trailing_whitespace_on_save
+        );
+        let markdown = config.settings_for(Lang::Markdown);
+        assert!(!markdown.auto_fill_on_save);
+        assert!(markdown.delete_trailing_whitespace_on_save);
     }
 
     #[test]

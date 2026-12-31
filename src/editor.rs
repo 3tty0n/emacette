@@ -2,7 +2,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::buffer::{Buffer, CaseOp, Coalesce, KillRing, Point, UndoTreeListing, UndoTreeRow};
+use crate::buffer::{
+    Buffer, CaseOp, Coalesce, KillRing, Point, SaveCleanup, UndoTreeListing, UndoTreeRow,
+};
 use crate::completion::{self, EditorCompletion};
 use crate::config::{Config, Settings};
 use crate::help;
@@ -3787,6 +3789,7 @@ impl Editor {
             self.prompt_write_file(false);
             return;
         }
+        self.clean_buffer_for_save();
         match self.buffer.save() {
             Ok(path) => {
                 self.message = format!("Wrote {}", path.display());
@@ -3814,6 +3817,7 @@ impl Editor {
             self.prompt_write_file(true);
             return;
         }
+        self.clean_buffer_for_save();
         match self.buffer.save() {
             Ok(_) => {
                 if self.mode == Lang::GitCommit
@@ -3954,14 +3958,39 @@ impl Editor {
         }
     }
 
+    fn clean_buffer_for_save(&mut self) {
+        let cleanup = Self::save_cleanup(&self.settings);
+        self.buffer.begin_command();
+        self.buffer.clean_for_save(cleanup);
+        self.buffer.end_command(None);
+    }
+
+    fn save_cleanup(settings: &Settings) -> SaveCleanup {
+        SaveCleanup {
+            delete_trailing_whitespace: settings.delete_trailing_whitespace_on_save,
+            auto_fill: settings.auto_fill_on_save,
+            fill_column: settings.fill_column,
+            tab_width: settings.tab_width,
+        }
+    }
+
     fn save_queued_buffer(&mut self, index: usize) {
         let result: Option<io::Result<PathBuf>> = if index == self.active_buffer {
+            self.clean_buffer_for_save();
             Some(self.buffer.save())
         } else {
             self.buffers
                 .get_mut(index)
-                .and_then(|slot| slot.buffer.as_mut())
-                .map(Buffer::save)
+                .and_then(|slot| {
+                    let cleanup = Self::save_cleanup(&slot.settings);
+                    slot.buffer.as_mut().map(|buffer| (buffer, cleanup))
+                })
+                .map(|(buffer, cleanup)| {
+                    buffer.begin_command();
+                    buffer.clean_for_save(cleanup);
+                    buffer.end_command(None);
+                    buffer.save()
+                })
         };
         match result {
             Some(Ok(path)) => self.message = format!("Wrote {}", path.display()),
@@ -5039,6 +5068,7 @@ impl Editor {
                 }
                 self.push_history(&trimmed);
                 let path = self.resolve_path(&trimmed);
+                self.clean_buffer_for_save();
                 match self.buffer.save_as(&path) {
                     Ok(()) => {
                         self.refresh_mode();

@@ -143,6 +143,44 @@ fn save_buffer_writes_the_file() {
 }
 
 #[test]
+fn save_trims_trailing_whitespace_when_enabled() {
+    let dir = temp_dir();
+    let path = dir.join("trailing.txt");
+    fs::write(&path, "keep\n").unwrap();
+    let mut config = Config::default();
+    config.parse("delete_trailing_whitespace_on_save = true");
+    let mut ed = Editor::from_text("a   \nb\t\n", Some(path.clone()), config);
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('s')]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn save_keeps_trailing_whitespace_by_default() {
+    let dir = temp_dir();
+    let path = dir.join("trailing.txt");
+    fs::write(&path, "keep\n").unwrap();
+    let mut ed = Editor::from_text("a   \nb\t\n", Some(path.clone()), Config::default());
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('s')]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a   \nb\t\n");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn save_wraps_long_lines_when_auto_fill_on_save_is_enabled() {
+    let dir = temp_dir();
+    let path = dir.join("wrapped.txt");
+    fs::write(&path, "keep\n").unwrap();
+    let mut config = Config::default();
+    config.parse("auto_fill_on_save = true\nfill_column = 10");
+    let mut ed = Editor::from_text("hello world foo bar", Some(path.clone()), config);
+    press(&mut ed, &[Key::ctrl('x'), Key::ctrl('s')]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "hello\nworld foo\nbar");
+    assert_eq!(ed.buffer_text(), "hello\nworld foo\nbar");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn write_file_prompt_creates_a_file_and_switches_mode() {
     let dir = temp_dir();
     let target = dir.join("new.rs");

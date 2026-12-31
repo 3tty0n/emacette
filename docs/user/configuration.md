@@ -36,6 +36,8 @@ line_numbers = true
 highlight_trailing_whitespace = true
 auto_indent = true
 auto_fill = false
+auto_fill_on_save = false
+delete_trailing_whitespace_on_save = false
 fill_column = 70
 truncate_lines = true        # false = soft-wrap long lines
 # editor_completion = true      # default: automatic in code files
@@ -73,7 +75,13 @@ diagnostics_popup = false
   delimiter for `(`, `[`, `{`, `"`, `'`, and `` ` ``; skip over an existing
   closing delimiter and delete an empty pair with `Backspace`; default `true`.
 - `auto_fill` (`auto-fill`, `auto_fill_mode`, `auto-fill-mode`) — enable
-  automatic hard wrapping; default `false`.
+  automatic hard wrapping while typing; default `false`.
+- `auto_fill_on_save` (`auto-fill-on-save`, `wrap_on_save`, `fill_on_save`) —
+  on save, break every line longer than `fill_column` at the last whitespace
+  that fits, copying the line's indentation to the new line; default `false`.
+- `delete_trailing_whitespace_on_save`
+  (`delete-trailing-whitespace-on-save`, `trim_trailing_whitespace_on_save`) —
+  on save, delete trailing spaces and tabs from every line; default `false`.
 - `fill_column` (`fill-column`) — auto-fill column; default `70`; range `1`–`1000`.
 - `truncate_lines` (`truncate-lines`, `truncate`) — truncate long lines and
   scroll horizontally; set to `false` for soft wrapping; default `true`.
@@ -139,6 +147,8 @@ These keys are valid in any language section and override the global value:
 - `auto_indent`
 - `auto_pairs`
 - `auto_fill`
+- `auto_fill_on_save`
+- `delete_trailing_whitespace_on_save`
 - `fill_column`
 - `truncate_lines`
 - `editor_completion`
@@ -205,6 +215,18 @@ See [LSP](lsp.md) for server examples and limitations.
 - Leading indentation is copied to the new line.
 - The mode line shows `Fill` while auto-fill is enabled.
 - The break is part of the same undo step as the character that triggered it.
+
+## Cleaning up on save
+
+- `delete_trailing_whitespace_on_save = true` removes trailing spaces and
+  tabs from every line before writing the file.
+- `auto_fill_on_save = true` breaks every line longer than `fill_column` at
+  the last whitespace that fits, copying the line's indentation to the new
+  line, before writing the file. Lines with no whitespace within the fill
+  column are left alone.
+- Both settings apply to `C-x C-s`, `C-x C-w`, `C-c C-c`, and the save
+  prompts on quit, and both default to `false`. The cleanup is a single
+  undo step, so undoing after a save brings the original text back.
 
 ## Soft wrapping
 

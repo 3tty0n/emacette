@@ -23,6 +23,12 @@ auto_pairs = true            # insert matching quotes/brackets
 auto_fill = false
 fill_column = 70
 
+# On save only (auto_fill above only affects typing): remove trailing spaces
+# and tabs from every line, and break lines longer than fill_column at the
+# last whitespace that fits. Both default to false and can be set per language.
+# delete_trailing_whitespace_on_save = true
+# auto_fill_on_save = true
+
 # true keeps one logical line on one screen row (horizontal scrolling).
 # false soft-wraps long lines at the terminal width.
 truncate_lines = true

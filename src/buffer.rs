@@ -4,6 +4,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::view::{char_width, display_width};
+
 pub type Line = Vec<char>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +58,14 @@ impl LineEnding {
             LineEnding::Crlf => "CRLF",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SaveCleanup {
+    pub delete_trailing_whitespace: bool,
+    pub auto_fill: bool,
+    pub fill_column: usize,
+    pub tab_width: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -577,6 +587,112 @@ impl Buffer {
             out.extend(line.iter().copied());
         }
         out
+    }
+
+    pub fn clean_for_save(&mut self, cleanup: SaveCleanup) -> bool {
+        if !cleanup.delete_trailing_whitespace && !cleanup.auto_fill {
+            return false;
+        }
+        let tab_width = cleanup.tab_width.max(1);
+        let mut new_lines: Vec<Line> = Vec::with_capacity(self.lines.len());
+        let mut spans: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let mut src: Line = if cleanup.delete_trailing_whitespace {
+                let mut trimmed = line.clone();
+                while matches!(trimmed.last(), Some(' ') | Some('\t')) {
+                    trimmed.pop();
+                }
+                trimmed
+            } else {
+                line.clone()
+            };
+            let mut row_spans: Vec<(usize, usize, usize)> = Vec::new();
+            if cleanup.auto_fill && cleanup.fill_column > 0 {
+                let indent: Line = src
+                    .iter()
+                    .take_while(|c| **c == ' ' || **c == '\t')
+                    .copied()
+                    .collect();
+                let mut seg = std::mem::take(&mut src);
+                let mut seg_orig = indent.len();
+                loop {
+                    let seg_indent = seg.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+                    if display_width(&seg, tab_width) <= cleanup.fill_column {
+                        row_spans.push((seg_orig, seg_orig + seg.len() - seg_indent, seg_indent));
+                        new_lines.push(seg);
+                        break;
+                    }
+                    let mut col = display_width(&seg[..seg_indent], tab_width);
+                    let mut break_idx = None;
+                    for (idx, &c) in seg.iter().enumerate().skip(seg_indent) {
+                        if (c == ' ' || c == '\t') && col <= cleanup.fill_column {
+                            break_idx = Some(idx);
+                        }
+                        col += char_width(c, col, tab_width);
+                        if col > cleanup.fill_column {
+                            break;
+                        }
+                    }
+                    let Some(break_idx) = break_idx.filter(|&idx| idx > seg_indent) else {
+                        row_spans.push((seg_orig, seg_orig + seg.len() - seg_indent, seg_indent));
+                        new_lines.push(seg);
+                        break;
+                    };
+                    let mut run_end = break_idx;
+                    while run_end < seg.len() && matches!(seg[run_end], ' ' | '\t') {
+                        run_end += 1;
+                    }
+                    row_spans.push((seg_orig, seg_orig + break_idx - seg_indent, seg_indent));
+                    new_lines.push(seg[..break_idx].to_vec());
+                    seg_orig += run_end - seg_indent;
+                    let mut next = indent.clone();
+                    next.extend_from_slice(&seg[run_end..]);
+                    seg = next;
+                }
+            } else {
+                row_spans.push((0, src.len(), 0));
+                new_lines.push(src);
+            }
+            spans.push(row_spans);
+        }
+        if new_lines == self.lines {
+            return false;
+        }
+        let point_row = self.point.row;
+        let point_col = self.point.col;
+        let old = std::mem::replace(&mut self.lines, new_lines);
+        let mut new_row = point_row;
+        for (row, row_spans) in spans.iter().enumerate() {
+            if row < point_row {
+                new_row += row_spans.len().saturating_sub(1);
+            }
+        }
+        if let Some(row_spans) = spans.get(point_row) {
+            let mut segment = row_spans.len() - 1;
+            for (i, &(_, end, _)) in row_spans.iter().enumerate() {
+                if point_col <= end {
+                    segment = i;
+                    break;
+                }
+            }
+            new_row += segment;
+            let (orig_start, orig_end, indent_len) = row_spans[segment];
+            let line = &self.lines[new_row];
+            let new_col = if segment == 0 {
+                point_col.min(orig_end).min(line.len())
+            } else if point_col < orig_start {
+                indent_len.min(line.len())
+            } else {
+                (indent_len + (point_col - orig_start)).min(line.len())
+            };
+            self.point = Point::new(new_row, new_col);
+        } else {
+            self.clamp_point();
+        }
+        self.record(0, old, self.lines.len());
+        self.goal_col = None;
+        self.modified = self.render_text() != self.saved_text;
+        true
     }
 
     pub fn save(&mut self) -> io::Result<PathBuf> {
@@ -3276,6 +3392,89 @@ mod tests {
         let mut buf = buffer("a  \nb\t\nc");
         assert_eq!(buf.delete_trailing_whitespace(), 3);
         assert_eq!(buf.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn clean_for_save_trims_trailing_whitespace() {
+        let mut buf = buffer("a  \nb\t\nc");
+        assert!(buf.clean_for_save(SaveCleanup {
+            delete_trailing_whitespace: true,
+            ..Default::default()
+        }));
+        assert_eq!(buf.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn clean_for_save_without_options_changes_nothing() {
+        let mut buf = buffer("a  \nlong line here");
+        assert!(!buf.clean_for_save(SaveCleanup::default()));
+        assert_eq!(buf.text(), "a  \nlong line here");
+    }
+
+    #[test]
+    fn clean_for_save_wraps_long_lines_at_word_boundaries() {
+        let mut buf = buffer("hello world foo bar");
+        assert!(buf.clean_for_save(SaveCleanup {
+            auto_fill: true,
+            fill_column: 10,
+            tab_width: 4,
+            ..Default::default()
+        }));
+        assert_eq!(buf.text(), "hello\nworld foo\nbar");
+    }
+
+    #[test]
+    fn clean_for_save_keeps_the_indent_of_wrapped_lines() {
+        let mut buf = buffer("  hello world foo");
+        assert!(buf.clean_for_save(SaveCleanup {
+            auto_fill: true,
+            fill_column: 10,
+            tab_width: 4,
+            ..Default::default()
+        }));
+        assert_eq!(buf.text(), "  hello\n  world\n  foo");
+    }
+
+    #[test]
+    fn clean_for_save_leaves_lines_without_a_break_point_alone() {
+        let mut buf = buffer("abcdefghijklmnop xy");
+        assert!(!buf.clean_for_save(SaveCleanup {
+            auto_fill: true,
+            fill_column: 10,
+            tab_width: 4,
+            ..Default::default()
+        }));
+        assert_eq!(buf.text(), "abcdefghijklmnop xy");
+    }
+
+    #[test]
+    fn clean_for_save_moves_the_point_with_wrapped_lines() {
+        let mut buf = buffer("hello world foo\nsecond line");
+        buf.set_point(Point::new(0, 14));
+        assert!(buf.clean_for_save(SaveCleanup {
+            auto_fill: true,
+            fill_column: 10,
+            tab_width: 4,
+            ..Default::default()
+        }));
+        assert_eq!(buf.text(), "hello\nworld foo\nsecond\nline");
+        assert_eq!(buf.point, Point::new(1, 8));
+    }
+
+    #[test]
+    fn clean_for_save_is_undoable() {
+        let mut buf = buffer("a  \nhello world foo");
+        buf.begin_command();
+        assert!(buf.clean_for_save(SaveCleanup {
+            delete_trailing_whitespace: true,
+            auto_fill: true,
+            fill_column: 10,
+            tab_width: 4,
+        }));
+        buf.end_command(None);
+        assert_eq!(buf.text(), "a\nhello\nworld foo");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "a  \nhello world foo");
     }
 
     #[test]
