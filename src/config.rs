@@ -611,6 +611,22 @@ mod tests {
         assert_eq!(config.settings_for(Lang::Latex).comment_start, "%");
         assert_eq!(config.settings_for(Lang::GitCommit).comment_start, "#");
         assert_eq!(config.settings_for(Lang::GitRebase).comment_start, "#");
+        assert!(config.delete_trailing_whitespace_on_save);
+        assert!(!config.auto_fill_on_save);
+        assert_eq!(
+            config.settings_for(Lang::Rust).lsp_command.as_deref(),
+            Some("rust-analyzer")
+        );
+        let markdown = config.settings_for(Lang::Markdown);
+        assert!(markdown.spell_check);
+        assert!(markdown.auto_fill);
+        assert!(markdown.auto_fill_on_save);
+        assert!(!markdown.delete_trailing_whitespace_on_save);
+        assert_eq!(markdown.lsp_command.as_deref(), Some("marksman server"));
+        let commit = config.settings_for(Lang::GitCommit);
+        assert!(commit.auto_fill_on_save);
+        assert_eq!(commit.fill_column, 72);
+        assert_eq!(config.settings_for(Lang::TypeScript).tab_width, 2);
     }
 
     #[test]
